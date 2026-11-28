@@ -1,5 +1,8 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
-import { mountHostAskRoutes, buildHostPrompt } from '../server/api/host-ask.js';
+import { mountHostAskRoutes, buildHostPrompt, resolveWebhookSecret } from '../server/api/host-ask.js';
 import { mountControlRoute } from '../server/api/control.js';
 import { mountExternalQueueRoutes } from '../server/api/external-queue.js';
 import { createStreamRegistry } from '../server/runtime-events.js';
@@ -57,7 +60,7 @@ describe('POST /api/host/ask & /api/host/reply', () => {
         standalone: true,
         nowPlaying: { title: '晴天', artist: '周杰伦' },
       },
-      socket: { remoteAddress: '100.86.99.72' },
+      socket: { remoteAddress: '198.51.100.10' },
     }, res);
 
     expect(res.statusCode).toBe(202);
@@ -122,6 +125,20 @@ describe('POST /api/host/ask & /api/host/reply', () => {
     });
     expect(prompt).toContain('就是爱你 - 陶喆');
     expect(prompt).toContain('"targetClientId": "phone-abc"');
+  });
+
+  it('resolveWebhookSecret 未配置环境变量时返回空，不读取硬编码本机路径，支持通用环境变量与外部 .env 文件', () => {
+    expect(resolveWebhookSecret({})).toBe('');
+    expect(resolveWebhookSecret({ CLAUDIO_HOST_WEBHOOK_SECRET: 'direct-secret' })).toBe('direct-secret');
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'claudio-host-ask-'));
+    const envPath = path.join(tmpDir, '.env');
+    try {
+      fs.writeFileSync(envPath, 'WEBHOOK_SECRET="file-secret-123"\n', 'utf8');
+      expect(resolveWebhookSecret({ CLAUDIO_HOST_WEBHOOK_ENV_PATH: envPath })).toBe('file-secret-123');
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });
 

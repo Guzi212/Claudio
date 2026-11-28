@@ -1,12 +1,26 @@
 node_modules/
 .env
+.env.*
+!.env.example
 state.db
 state.db-journal
 state.db-wal
 state.db-shm
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
 logs/
 *.log
 cache/
+mobile-access*.txt
+*.pem
+*.key
+*.crt
 
 # OS
 .DS_Store
