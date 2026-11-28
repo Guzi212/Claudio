@@ -62,7 +62,7 @@ describe('safe dynamic UI', () => {
     expect(statusEl.textContent).toContain('未登录');
     expect(btnEl.textContent).toBe('扫码登录');
 
-    renderProviderLoginState(statusEl, btnEl, { ok: true, loggedIn: true, detail: 'logged in (Loic)' });
+    renderProviderLoginState(statusEl, btnEl, { ok: true, loggedIn: true, detail: 'logged in (demo-user)' });
     expect(statusEl.textContent).toContain('已登录');
     expect(btnEl.textContent).toBe('重扫码');
     restore();

@@ -1,13 +1,11 @@
 // 手机 / 播放页主持人对话框中转：
 // 前端只调同源 POST /api/host/ask（走现有 authMiddleware 鉴权，零前端密钥），
-// 后端仅向本机 mirasim-webhook 的单一目标助手 `claudio`（Claudio主持人）投递，
+// 后端仅向本机配置的主持人 Webhook 服务单一目标助手投递，
 // 并携带 targetClientId，让主持人选歌与播控精准作用到当前手机，不打断电脑端。
 import fs from 'node:fs';
-import path from 'node:path';
 
 const DEFAULT_WEBHOOK_BASE = 'http://127.0.0.1:18790';
-const DEFAULT_WEBHOOK_ENV = 'D:\\works\\mirasim-webhook\\.env';
-const TARGET_ASSISTANT = 'claudio';
+const DEFAULT_TARGET_ASSISTANT = 'claudio';
 const MAX_MESSAGE_CHARS = 300;
 const RATE_WINDOW_MS = 60_000;
 const RATE_MAX_REQUESTS = 6;
@@ -39,9 +37,10 @@ function readSecretFromEnvFile(envPath) {
 }
 
 export function resolveWebhookSecret(env = process.env) {
-  const direct = String(env.MIRASIM_WEBHOOK_SECRET || '').trim();
+  const direct = String(env.CLAUDIO_HOST_WEBHOOK_SECRET || env.MIRASIM_WEBHOOK_SECRET || '').trim();
   if (direct) return direct;
-  const envFile = String(env.MIRASIM_WEBHOOK_ENV_PATH || DEFAULT_WEBHOOK_ENV).trim();
+  const envFile = String(env.CLAUDIO_HOST_WEBHOOK_ENV_PATH || env.MIRASIM_WEBHOOK_ENV_PATH || '').trim();
+  if (!envFile) return '';
   return readSecretFromEnvFile(envFile);
 }
 
@@ -99,7 +98,17 @@ export function mountHostAskRoutes(app, deps = {}) {
   const sendToClient = typeof deps.sendToClient === 'function' ? deps.sendToClient : () => 0;
   const broadcast = typeof deps.broadcast === 'function' ? deps.broadcast : () => {};
   const getSecret = typeof deps.getSecret === 'function' ? deps.getSecret : () => resolveWebhookSecret();
-  const webhookBase = String(deps.webhookBase || process.env.MIRASIM_WEBHOOK_URL || DEFAULT_WEBHOOK_BASE).replace(/\/+$/, '');
+  const webhookBase = String(
+    deps.webhookBase
+      || process.env.CLAUDIO_HOST_WEBHOOK_URL
+      || process.env.MIRASIM_WEBHOOK_URL
+      || DEFAULT_WEBHOOK_BASE,
+  ).replace(/\/+$/, '');
+  const targetAssistant = String(
+    deps.targetAssistant
+      || process.env.CLAUDIO_HOST_WEBHOOK_TARGET
+      || DEFAULT_TARGET_ASSISTANT,
+  ).trim() || DEFAULT_TARGET_ASSISTANT;
   const checkLimit = createRateLimiter({
     max: deps.rateMax ?? RATE_MAX_REQUESTS,
     windowMs: deps.rateWindowMs ?? RATE_WINDOW_MS,
@@ -144,7 +153,7 @@ export function mountHostAskRoutes(app, deps = {}) {
 
     const requestId = `host-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
     const text = buildHostPrompt({ message, clientId, standalone, nowPlaying });
-    const url = `${webhookBase}/webhook/assistant/${TARGET_ASSISTANT}`;
+    const url = `${webhookBase}/webhook/assistant/${encodeURIComponent(targetAssistant)}`;
 
     try {
       const upstream = await fetchImpl(url, {
