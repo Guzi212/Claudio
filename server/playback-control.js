@@ -1,6 +1,6 @@
 // 播放控制与状态快照。聊天里的 /skip 和 bot 的 /api/control 共用这里。
 import { defaultVolume } from './volume-store.js';
-import { continuePoolView } from './continue-pool.js';
+import { continueFromPool, continuePoolView } from './continue-pool.js';
 import {
   reportedQueueIndex,
   queueFinished,
@@ -155,7 +155,7 @@ function trackOf(queue, index) {
   };
 }
 
-export function applyControl(runtime, { command, arg, value } = {}) {
+export function applyControl(runtime, { command, arg, value, db } = {}) {
   const cmd = String(command || '').toLowerCase();
   if (!Array.isArray(runtime.queue)) {
     runtime.queue = [];
@@ -183,6 +183,16 @@ export function applyControl(runtime, { command, arg, value } = {}) {
           command: 'next',
           say: `▶ 下一首：${queue[runtime.index]?.title || '(队列结束)'}`,
           feedback: skipped ? { kind: 'skip', ...skipped } : null,
+        };
+      }
+      const wasEnded = runtime.trackEnded === true;
+      if (queue.length && continueFromPool(runtime, { db })) {
+        return {
+          ...base(),
+          command: 'next',
+          continued: true,
+          say: `▶ 下一首：${runtime.queue[runtime.index]?.title || '(队列结束)'}`,
+          feedback: skipped && !wasEnded ? { kind: 'skip', ...skipped } : null,
         };
       }
       return {
@@ -213,6 +223,15 @@ export function applyControl(runtime, { command, arg, value } = {}) {
     case 'play':
     case 'resume':
       if (queueFinished(runtime)) {
+        if (continueFromPool(runtime, { db })) {
+          return {
+            ...base(),
+            command: 'play',
+            continued: true,
+            say: `▶ ${runtime.queue[runtime.index]?.title || ''}`,
+            feedback: null,
+          };
+        }
         restartFromStart(runtime);
         return { ...base(), command: 'play', say: `▶ ${queue[0]?.title || ''}`, feedback: null };
       }
@@ -225,6 +244,15 @@ export function applyControl(runtime, { command, arg, value } = {}) {
         return { ...base(), command: 'toggle', say: '队列是空的', feedback: null };
       }
       if (queueFinished(runtime)) {
+        if (continueFromPool(runtime, { db })) {
+          return {
+            ...base(),
+            command: 'toggle',
+            continued: true,
+            say: `▶ ${runtime.queue[runtime.index]?.title || ''}`,
+            feedback: null,
+          };
+        }
         restartFromStart(runtime);
         return { ...base(), command: 'toggle', say: `▶ ${queue[0]?.title || ''}`, feedback: null };
       }

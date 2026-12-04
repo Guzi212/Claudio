@@ -101,7 +101,7 @@ describe('radio visual contract (ink-on-xuan-paper)', () => {
   });
 
   it('离线壳缓存覆盖新增资源与全部水墨/品牌/像素素材', () => {
-    expect(sw).toMatch(/const CACHE = 'claudio-shell-v38'/);
+    expect(sw).toMatch(/const CACHE = 'claudio-shell-v39'/);
     expect(sw).toContain('\'/leader-claim.js\'');
     expect(sw).toContain('\'/mobile-mode.js\'');
     expect(sw).toContain('\'/theme-store.js\'');
@@ -114,6 +114,7 @@ describe('radio visual contract (ink-on-xuan-paper)', () => {
     expect(sw).toContain('\'/external-playback.js\'');
     expect(sw).not.toContain('\'/boot-playback.js\'');
     expect(sw).toContain('\'/runtime-sync.js\'');
+    expect(sw).toContain('\'/playback-recovery.js\'');
     expect(sw).toContain('\'/player-mode.js\'');
     expect(sw).toContain('\'/views/playlists.js\'');
     expect(sw).not.toContain('studio-visual.js');
