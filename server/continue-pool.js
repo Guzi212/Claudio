@@ -3,6 +3,17 @@ import { trimPlayedHistory } from './queue-source.js';
 // 续播池：只保存主持人已经选好的歌，队列播完后按序/随机续播。
 export const CONTINUE_POOL_KEY = 'continue_pool';
 
+// 用 WeakMap 记录每次续播的边界（绝对位置 + 曲目引用），跨 /api/runtime 与 /api/control 共享，
+// 且不挂载到 runtime 可枚举字段上，避免污染 /api/status 或 WS 广播载荷。
+const continueBoundaries = new WeakMap();
+
+export function activeContinueBoundary(runtime) {
+  const boundary = runtime ? continueBoundaries.get(runtime) : null;
+  if (!boundary) return null;
+  const localIndex = boundary.index - (runtime.queueOffset || 0);
+  return runtime.queue?.[localIndex] === boundary.track ? boundary : null;
+}
+
 export function shuffleTracks(tracks, random = Math.random) {
   for (let i = tracks.length - 1; i > 0; i -= 1) {
     const j = Math.floor(random() * (i + 1));
@@ -26,8 +37,9 @@ export function readContinuePool(db) {
 }
 
 export function saveContinuePool(db, pool) {
-  if (pool) db.setPref(CONTINUE_POOL_KEY, JSON.stringify(pool));
-  else db.delPref(CONTINUE_POOL_KEY);
+  if (!db) return;
+  if (pool) db.setPref?.(CONTINUE_POOL_KEY, JSON.stringify(pool));
+  else db.delPref?.(CONTINUE_POOL_KEY);
 }
 
 export function continuePoolView(runtime, { tracks = false } = {}) {
@@ -90,5 +102,10 @@ export function continueFromPool(runtime, { db, random = Math.random } = {}) {
   runtime.queuedAt = queuedAt;
   runtime.queuedSource = 'continue-pool';
   runtime.lastReason = items[0]?.reason || '';
+  continueBoundaries.set(runtime, {
+    track: runtime.queue[runtime.index],
+    index: runtime.index + (runtime.queueOffset || 0),
+    awaitingPlayback: true,
+  });
   return true;
 }

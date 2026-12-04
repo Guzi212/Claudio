@@ -31,7 +31,7 @@ export function mountChatRoute(app, deps = {}) {
     const intent = routeMessage(message);
 
     if (intent.intent === 'control') {
-      const result = applyControl(runtime, { command: intent.command, arg: intent.arg, value: intent.arg });
+      const result = applyControl(runtime, { command: intent.command, arg: intent.arg, value: intent.arg, db });
       if (!result.ok) {
         const say = result.error || `(未实现的命令：${intent.command})`;
         db.addMessage('assistant', say);

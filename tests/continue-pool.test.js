@@ -422,6 +422,40 @@ describe('队尾续播', () => {
     expect(s.runtime.queue[1].title).toBe('池二');
     expect(s.runtime.continuePool.continuedCount).toBe(2);
   });
+
+  it('队尾执行 next/skip 直接衔接续播池，同步建立边界并记录 skip 反馈', async () => {
+    const s = setup();
+    const addFeedback = vi.fn();
+    s.db.addFeedback = addFeedback;
+    await s.set({ batchSize: 2 });
+    const res = await s.call('POST /api/control', { command: 'next' });
+    expect(res.body).toMatchObject({ ok: true, command: 'next', continued: true, index: 1, paused: false });
+    expect(s.runtime.queue[1].title).toBe('池一');
+    expect(s.runtime.continuePool.continuedCount).toBe(2);
+    expect(readContinuePool(s.db).continuedCount).toBe(2);
+    expect(addFeedback).toHaveBeenCalledWith(expect.objectContaining({ kind: 'skip', title: '主持人选歌' }));
+    // 控制指令续播后，旧曲迟到的 ended 仍应被共享边界挡住，不能重复续一批。
+    const late = await s.end({ index: 0, queueOffset: 0 });
+    expect(late.body).toMatchObject({ stale: true, continued: false });
+    expect(s.runtime.continuePool.continuedCount).toBe(2);
+  });
+
+  it('队列放完后再配置续播池，play/toggle 衔接续播池而非重播旧队首', async () => {
+    const s = setup();
+    await s.end();
+    expect(queueFinished(s.runtime)).toBe(true);
+    await s.set({ batchSize: 1 });
+    const res = await s.call('POST /api/control', { command: 'play' });
+    expect(res.body).toMatchObject({ ok: true, command: 'play', continued: true, index: 1, paused: false });
+    expect(s.runtime.queue[1].title).toBe('池一');
+    expect(s.runtime.trackEnded).toBe(false);
+    // 再次放完且池已耗尽/关闭时，toggle 保持回队首重播。
+    await s.call('DELETE /api/continue-pool');
+    await s.end({ index: 1 });
+    const replay = await s.call('POST /api/control', { command: 'toggle' });
+    expect(replay.body).toMatchObject({ ok: true, command: 'toggle', index: 0, paused: false });
+    expect(replay.body.continued).toBeUndefined();
+  });
 });
 
 describe('续播池持久化', () => {
