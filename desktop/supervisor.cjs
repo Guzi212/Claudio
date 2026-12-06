@@ -3,10 +3,55 @@ const path = require('node:path');
 const { spawn } = require('node:child_process');
 
 const DEFAULT_WAIT_MS = 18_000;
+const DEFAULT_UPSTREAM_WAIT_MS = 10_000;
 const DEFAULT_INTERVAL_MS = 350;
+const LOCAL_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', '::1', '0.0.0.0']);
+const PROXY_ENV_KEYS = ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy'];
 
 function sleep(ms) {
   return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+function isTruthyFlag(value) {
+  return ['1', 'true', 'yes'].includes(String(value || '').trim().toLowerCase());
+}
+
+function localApiPort(base) {
+  const raw = String(base || '').trim();
+  if (!raw) return null;
+  let url;
+  try {
+    url = new URL(raw);
+  } catch {
+    return null;
+  }
+  const host = url.hostname.toLowerCase();
+  if (!LOCAL_HOSTS.has(host) && !host.startsWith('127.')) return null;
+  if (url.port) return Number(url.port) || null;
+  return url.protocol === 'https:' ? 443 : 80;
+}
+
+function cleanChildEnv(sourceEnv = {}, { stripProxy = false } = {}) {
+  const next = { ...sourceEnv };
+  for (const key of Object.keys(next)) {
+    if (key.toUpperCase() === 'ELECTRON_RUN_AS_NODE') {
+      delete next[key];
+    }
+  }
+  if (stripProxy) {
+    for (const key of PROXY_ENV_KEYS) {
+      delete next[key];
+    }
+  }
+  return next;
+}
+
+function resolveQqPython(qqApiDir, platform, existsSyncImpl = fs.existsSync) {
+  const venvPy = platform === 'win32'
+    ? path.join(qqApiDir, '.venv', 'Scripts', 'python.exe')
+    : path.join(qqApiDir, '.venv', 'bin', 'python');
+  if (existsSyncImpl(venvPy)) return venvPy;
+  return platform === 'win32' ? 'python' : 'python3';
 }
 
 async function isHttpReachable(url, { fetchImpl = globalThis.fetch, timeoutMs = 1500 } = {}) {
@@ -53,13 +98,20 @@ function defaultKillChild(child, platform = process.platform) {
 
 function createSupervisor({
   projectRoot = path.resolve(__dirname, '..'),
-  port = Number(process.env.PORT) || 8080,
-  kugouApiBase = process.env.KUGOU_API_BASE || 'http://127.0.0.1:33400',
-  kugouApiDir = path.resolve(projectRoot, process.env.KUGOU_API_DIR || '../KuGouMusicApi'),
-  skipKugou = ['1', 'true', 'yes'].includes(String(process.env.CLAUDIO_SKIP_KUGOU || '').toLowerCase()),
-  claudioDbPath = process.env.CLAUDIO_DB_PATH || '',
-  nodeCommand = '',
   env = process.env,
+  port = Number(env.PORT) || 8080,
+  kugouApiBase = env.KUGOU_API_BASE || 'http://127.0.0.1:33400',
+  kugouApiDir = path.resolve(projectRoot, env.KUGOU_API_DIR || '../KuGouMusicApi'),
+  kugouProxy = String(env.KUGOU_PROXY || '').trim(),
+  skipKugou = isTruthyFlag(env.CLAUDIO_SKIP_KUGOU),
+  neteaseApiBase = String(env.NETEASE_API_BASE || '').trim(),
+  neteaseApiDir = path.resolve(projectRoot, env.NETEASE_API_DIR || '../NeteaseCloudMusicApiEnhanced'),
+  skipNetease = isTruthyFlag(env.CLAUDIO_SKIP_NETEASE),
+  qqApiBase = String(env.QQ_API_BASE || '').trim(),
+  qqApiDir = path.resolve(projectRoot, env.QQ_API_DIR || '../QQMusicApi'),
+  skipQq = isTruthyFlag(env.CLAUDIO_SKIP_QQ),
+  claudioDbPath = env.CLAUDIO_DB_PATH || '',
+  nodeCommand = '',
   platform = process.platform,
   fetchImpl = globalThis.fetch,
   spawnImpl = spawn,
@@ -72,28 +124,23 @@ function createSupervisor({
   const claudioUrl = `http://127.0.0.1:${port}`;
   const healthUrl = `${claudioUrl}/api/health`;
 
-  function parseKugouPort() {
-    try {
-      const u = new URL(kugouApiBase);
-      return Number(u.port) || 33400;
-    } catch {
-      return 33400;
-    }
-  }
-
   async function ensureKugou() {
     if (skipKugou) return { started: false, skipped: true };
     if (await isHttpReachable(kugouApiBase, { fetchImpl })) {
       return { started: false, reused: true };
     }
+    const kugouPort = localApiPort(kugouApiBase);
+    if (!kugouPort) {
+      return { started: false, remote: true };
+    }
     if (!existsSyncImpl(path.join(kugouApiDir, 'package.json'))) {
       return { started: false, missingDir: true };
     }
-    const kugouPort = parseKugouPort();
     const kugouEnv = {
-      ...env,
+      ...cleanChildEnv(env),
       PORT: String(kugouPort),
       HOST: '127.0.0.1',
+      ...(kugouProxy ? { KUGOU_API_PROXY: kugouProxy } : {}),
     };
     const cmd = platform === 'win32' ? 'npm.cmd start' : 'npm';
     const args = platform === 'win32' ? [] : ['start'];
@@ -106,8 +153,83 @@ function createSupervisor({
       stdio: 'ignore',
     });
     ownedChildren.push(child);
-    await waitForHttp(kugouApiBase, { timeoutMs: 12_000, fetchImpl, sleepImpl });
-    return { started: true };
+    const ready = await waitForHttp(kugouApiBase, { timeoutMs: 12_000, fetchImpl, sleepImpl });
+    return { started: true, ready };
+  }
+
+  async function ensureNetease() {
+    if (skipNetease || !neteaseApiBase) return { started: false, skipped: true };
+    if (await isHttpReachable(neteaseApiBase, { fetchImpl })) {
+      return { started: false, reused: true };
+    }
+    const neteasePort = localApiPort(neteaseApiBase);
+    if (!neteasePort) {
+      return { started: false, remote: true };
+    }
+    if (!existsSyncImpl(path.join(neteaseApiDir, 'package.json'))) {
+      return { started: false, missingDir: true };
+    }
+    const neteaseEnv = {
+      ...cleanChildEnv(env),
+      PORT: String(neteasePort),
+      HOST: '127.0.0.1',
+      ENABLE_GENERAL_UNBLOCK: 'false',
+    };
+    const cmd = platform === 'win32' ? 'npm.cmd start' : 'npm';
+    const args = platform === 'win32' ? [] : ['start'];
+    log(`[desktop] starting NeteaseApi on :${neteasePort}`);
+    const child = spawnImpl(cmd, args, {
+      cwd: neteaseApiDir,
+      env: neteaseEnv,
+      shell: platform === 'win32',
+      windowsHide: true,
+      stdio: 'ignore',
+    });
+    ownedChildren.push(child);
+    const ready = await waitForHttp(neteaseApiBase, { timeoutMs: DEFAULT_UPSTREAM_WAIT_MS, fetchImpl, sleepImpl });
+    if (!ready) {
+      log(`[desktop] NeteaseApi did not respond at ${neteaseApiBase} in time (continuing)`);
+    }
+    return { started: true, ready };
+  }
+
+  async function ensureQq() {
+    if (skipQq || !qqApiBase) return { started: false, skipped: true };
+    const qqHealthUrl = `${qqApiBase.replace(/\/+$/, '')}/health`;
+    if (await isHttpReachable(qqHealthUrl, { fetchImpl })) {
+      return { started: false, reused: true };
+    }
+    const qqPort = localApiPort(qqApiBase);
+    if (!qqPort) {
+      return { started: false, remote: true };
+    }
+    const qqServerScript = path.join(projectRoot, 'scripts', 'qq-music-server.py');
+    if (!existsSyncImpl(qqApiDir) || !existsSyncImpl(qqServerScript)) {
+      return { started: false, missingDir: true };
+    }
+    // 剥掉宿主代理 env（如 Clash socks5），防止底层 niquests 缺 socks 依赖或触发腾讯风控。
+    const qqEnv = {
+      ...cleanChildEnv(env, { stripProxy: true }),
+      PORT: String(qqPort),
+      HOST: '127.0.0.1',
+      QQ_API_DIR: qqApiDir,
+      PYTHONDONTWRITEBYTECODE: '1',
+    };
+    const pythonCmd = resolveQqPython(qqApiDir, platform, existsSyncImpl);
+    log(`[desktop] starting QQMusicApi wrapper on :${qqPort}`);
+    const child = spawnImpl(pythonCmd, [qqServerScript], {
+      cwd: projectRoot,
+      env: qqEnv,
+      shell: false,
+      windowsHide: true,
+      stdio: 'ignore',
+    });
+    ownedChildren.push(child);
+    const ready = await waitForHttp(qqHealthUrl, { timeoutMs: DEFAULT_UPSTREAM_WAIT_MS, fetchImpl, sleepImpl });
+    if (!ready) {
+      log(`[desktop] QQMusicApi wrapper did not respond at ${qqHealthUrl} in time (continuing)`);
+    }
+    return { started: true, ready };
   }
 
   async function ensureClaudio() {
@@ -118,7 +240,7 @@ function createSupervisor({
     const useElectronAsNode = !nodeCommand && Boolean(process.versions?.electron);
     const exec = nodeCommand || process.execPath;
     const childEnv = {
-      ...env,
+      ...cleanChildEnv(env),
       PORT: String(port),
       ...(claudioDbPath ? { CLAUDIO_DB_PATH: claudioDbPath } : {}),
       ...(useElectronAsNode ? { ELECTRON_RUN_AS_NODE: '1' } : {}),
@@ -141,9 +263,13 @@ function createSupervisor({
   }
 
   async function ensureReady() {
-    const kugou = await ensureKugou();
+    const [kugou, netease, qq] = await Promise.all([
+      ensureKugou(),
+      ensureNetease(),
+      ensureQq(),
+    ]);
     const claudio = await ensureClaudio();
-    return { url: claudio.url, claudio, kugou };
+    return { url: claudio.url, claudio, kugou, netease, qq };
   }
 
   function stop() {
@@ -163,6 +289,8 @@ function createSupervisor({
 }
 
 module.exports = {
+  localApiPort,
+  resolveQqPython,
   isHttpReachable,
   waitForHttp,
   createSupervisor,

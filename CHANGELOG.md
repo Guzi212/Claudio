@@ -2,6 +2,7 @@
 
 ## 未发布
 
+- **修复桌面端自启漏拉网易云/QQ 上游、状态栏离在线冲突与队尾展示**：桌面端 `desktop/main.cjs` 启动前自动读取 `.env`，`desktop/supervisor.cjs` 并行拉起/复用酷狗、网易云、QQ 三个本机音源服务（QQ 自动剥离宿主代理环境变量）后再启动 Claudio 主服务，解决桌面端拉起后网易云曲目无法取链的问题；桌面壳快捷键/托盘控制不再把电台主持人身份覆写为 `Desktop Shell`；顶部与底部状态栏同步响应 WebSocket 断连状态且窗口重新聚焦时立刻重连；切歌时先更新「接下来」队列并在队尾启用续播池时提示待续播状态。
 - **修复 Windows 后台/助手会话启动桌面端无窗口、命令退出即关与托盘报错**：`scripts/open-player.ps1` 与 `npm run desktop` 优先经由 Windows Explorer 桌面 Shell COM 持久拉起（自动落入 `WinSta0\Default`、脱离瞬时命令 Job Object 且不含继承的 `ELECTRON_RUN_AS_NODE`，并保留 `WinSta0\Default` `CreateProcessW` 兜底），启动前自动清理困在隐藏桌面的无窗僵尸进程，启动后校验真实可见窗口句柄（拉不起直接报错退出，不再假成功或静默改开浏览器）；Electron 主进程补齐窗口显式唤醒兜底与托盘容错。
 - **队尾自动续播与过期直链恢复加固**：直链过期加载报错时自动强刷一次（暂停态仅静默刷新不误播）；队尾报错/取链失败、WS 瞬断漏广播、断网重连及队尾切下一首/恢复播放均正确衔接活跃续播池，并加入连续失败 3 次熔断保护。
 - **手机登录态持久化**：`claudio_session` 会话改由本地 SQLite（`state.db`）持久化保存（仅存会话哈希与令牌指纹），服务或电脑重启后 30 天内无需重新输入 token 登录；更换 `CLAUDIO_API_TOKEN` 后旧会话自动失效。

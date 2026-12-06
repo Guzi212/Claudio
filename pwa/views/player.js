@@ -173,6 +173,7 @@ async function primePlaybackInGesture() {
   }
 }
 let activeAgent = null;
+let wsConnected = true;
 let activeSession = null;
 let volumeReportTimer = null;
 let appliedSay = '';
@@ -536,6 +537,8 @@ function rememberQueueMeta(data) {
   if ('continuePool' in data) {
     const pool = data.continuePool;
     state.continuePoolActive = Boolean(pool && (pool.active ?? (pool.loop || pool.cursor < pool.tracks?.length)));
+    state.continuePoolSize = Number(pool?.size ?? pool?.tracks?.length) || 0;
+    state.continuePoolRemaining = Number(pool?.remaining) || 0;
   }
   if ('queuedAt' in data) queuedAt = data.queuedAt || '';
   const reason = data.lastReason ?? data.reason;
@@ -551,7 +554,10 @@ function paintHostChrome() {
     roleChipEl.textContent = '电台主持人';
   }
   const footerStatusEl = document.getElementById('footer-agent-status');
-  if (footerStatusEl) footerStatusEl.textContent = `${agentName} 在线`;
+  if (footerStatusEl) {
+    footerStatusEl.textContent = wsConnected ? `${agentName} 在线` : `${agentName} 离线`;
+    footerStatusEl.closest('.connection')?.classList.toggle('is-offline', !wsConnected);
+  }
 
   const line = document.getElementById('host-line');
   const time = document.getElementById('host-time');
@@ -574,11 +580,16 @@ function paintHostChrome() {
   }
   if (!state.queue.length) {
     time.hidden = false;
-    time.textContent = '· 在线';
+    time.textContent = wsConnected ? '· 在线' : '· 离线';
     return;
   }
   time.hidden = true;
   time.textContent = '';
+}
+
+export function applyConnectionState(connected) {
+  wsConnected = Boolean(connected);
+  paintHostChrome();
 }
 
 function paintTrackProvider(track) {
@@ -1180,6 +1191,8 @@ async function playIndex(i, { autoplay = true, startAt = 0, resume = false, rest
     npTitle.textContent = t.title;
     npArtist.textContent = t.artist;
     setStudioTrack(t);
+    npBox.classList.remove('hidden');
+    renderQueuePanel();
     if (!t.isTts) {
       setConsoleDialog(`接下来播放 ${t.title} — ${t.artist}。`);
     }
@@ -1353,7 +1366,14 @@ function renderQueuePanel() {
     if (!track || track.isTts) continue;
     upcoming.push({ track, index: i });
   }
-  if (count) count.textContent = `${upcoming.length} 首`;
+  if (count) {
+    if (upcoming.length === 0 && state.continuePoolActive) {
+      const poolCount = state.continuePoolSize || state.continuePoolRemaining;
+      count.textContent = poolCount > 0 ? `待续播 · 续播池 ${poolCount} 首` : '待续播 · 续播池就绪';
+    } else {
+      count.textContent = `${upcoming.length} 首`;
+    }
+  }
   queueList.innerHTML = upcoming.map(({ track, index }, offset) => {
     const reason = String(track.reason || '').trim();
     const cover = String(track.cover || '').trim();

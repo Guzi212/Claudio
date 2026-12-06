@@ -252,6 +252,18 @@ describe('POST /api/control', () => {
     expect(res.statusCode).toBe(400);
     expect(res.body.ok).toBe(false);
   });
+
+  it('desktop-shell 本地控制不覆写当前电台主持人 activeAgent', async () => {
+    const { app, runtime } = setup();
+    runtime.activeAgent = { id: 'claudio-dj', name: 'Claudio 主持人', updatedAt: '2026-12-06T06:31:00.000Z' };
+    const res = mockRes();
+    await app.routes['POST /api/control']({
+      body: { command: 'toggle', agentId: 'desktop-shell', agentName: 'Desktop Shell' },
+    }, res);
+    expect(res.statusCode).toBe(200);
+    expect(runtime.activeAgent.id).toBe('claudio-dj');
+    expect(runtime.activeAgent.name).toBe('Claudio 主持人');
+  });
 });
 
 describe('播放进度', () => {
