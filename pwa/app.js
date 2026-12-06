@@ -7,6 +7,7 @@ import {
   applyExternalQueue,
   applyClientControl,
   applyHostReply,
+  applyConnectionState,
   syncFromServer,
 } from './views/player.js';
 import { getClientId } from './client-id.js';
@@ -219,10 +220,12 @@ function connectWs() {
       everConnected = true;
       attempt = 0;
       setStatus('● 在线');
+      applyConnectionState(true);
       if (reconnected) syncFromServer({ silent: true, keepOverlay: true });
     });
     ws.addEventListener('close', () => {
       setStatus('● 离线');
+      applyConnectionState(false);
       // 认领随连接结束即死，旧意图清掉，不留给重连自动复活。
       setWantsPlaybackHere(false);
       scheduleRetry();
@@ -295,6 +298,7 @@ function connectWs() {
     open();
   };
   document.addEventListener('visibilitychange', kick);
+  window.addEventListener('focus', kick);
   window.addEventListener('online', kick);
   window.addEventListener('pageshow', ev => { if (ev.persisted) kick(); });
 

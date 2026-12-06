@@ -24,10 +24,19 @@ describe('WS 断线重连', () => {
     expect(app).toContain('applyRuntime(evt.runtime');
   });
 
-  it('页面回到前台/网络恢复/bfcache 恢复时立刻补一次连接', () => {
+  it('页面回到前台/窗口获焦/网络恢复/bfcache 恢复时立刻补一次连接', () => {
     expect(app).toContain("addEventListener('visibilitychange'");
+    expect(app).toContain("addEventListener('focus'");
     expect(app).toContain("addEventListener('online'");
     expect(app).toContain("ev.persisted");
+  });
+
+  it('WS 在线与断连状态同步到底部状态栏，避免右上角离线而右下角仍显示在线', () => {
+    expect(app).toContain('applyConnectionState(true)');
+    expect(app).toContain('applyConnectionState(false)');
+    expect(player).toContain('export function applyConnectionState(');
+    expect(player).toContain("classList.toggle('is-offline', !wsConnected)");
+    expect(player).toContain('`${agentName} 离线`');
   });
 
   it('页面关掉前不把服务端状态改成暂停（重连只读不写）', () => {

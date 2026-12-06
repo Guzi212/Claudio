@@ -452,6 +452,8 @@ section.view-player { position: relative; overflow-y: auto; background: transpar
 .footer-left, .connection { display: flex; align-items: center; gap: 8px; }
 .footer-left .icon { width: 14px; height: 14px; }
 .connection .live-dot { width: 6px; height: 6px; }
+.connection.is-offline { color: var(--muted); }
+.connection.is-offline .live-dot { background: var(--off); }
 
 /* Empty and permission states: ink-blob waits inside a brushed enso. */
 .empty-stage { display: none; }
@@ -1093,6 +1095,7 @@ html.is-mini, html.is-mini body { overflow: hidden; }
   background: var(--pixel-sky);
 }
 :root[data-theme="pixel"] .paused .playing-state .live-dot { background: var(--off); }
+:root[data-theme="pixel"] .connection.is-offline .live-dot { background: var(--off); }
 :root[data-theme="pixel"] .track-info h1 {
   color: #F8FAFC;
   font-weight: 700;

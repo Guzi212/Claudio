@@ -118,14 +118,131 @@ describe('desktop process supervisor', () => {
     expect(killImpl).toHaveBeenCalledTimes(1);
     expect(killImpl).toHaveBeenCalledWith(fakeChild);
   });
+
+  it('配置多音源时并行拉起缺失的酷狗/网易云/QQ 上游，QQ 剥离代理 env，stop 统一回收', async () => {
+    const readyUrls = new Set();
+    const spawned = [];
+    const spawnImpl = vi.fn((cmd, args, opts) => {
+      const child = { pid: 10000 + spawned.length, killed: false, kill: vi.fn() };
+      spawned.push({ cmd, args, opts, child });
+      const port = String(opts?.env?.PORT || '');
+      setTimeout(() => {
+        if (port === '33400') readyUrls.add('33400');
+        if (port === '33401') readyUrls.add('33401');
+        if (port === '33402') readyUrls.add('33402');
+        if (port === '18090') readyUrls.add('18090');
+      }, 5);
+      return child;
+    });
+    const fetchImpl = vi.fn(async url => {
+      const s = String(url);
+      for (const p of readyUrls) {
+        if (s.includes(`:${p}`)) return { ok: true, status: 200 };
+      }
+      throw new Error('ECONNREFUSED');
+    });
+    const killImpl = vi.fn();
+
+    const sup = supervisor.createSupervisor({
+      projectRoot: '/workspace/Claudio',
+      port: 18090,
+      platform: 'darwin',
+      env: {
+        PORT: '18090',
+        KUGOU_API_BASE: 'http://localhost:33400',
+        KUGOU_PROXY: 'http://127.0.0.1:7897',
+        NETEASE_API_BASE: 'http://localhost:33401',
+        NETEASE_API_DIR: '../NeteaseCloudMusicApiEnhanced',
+        QQ_API_BASE: 'http://localhost:33402',
+        QQ_API_DIR: '../QQMusicApi',
+        HTTP_PROXY: 'http://127.0.0.1:7897',
+        HTTPS_PROXY: 'http://127.0.0.1:7897',
+        ALL_PROXY: 'socks5://127.0.0.1:7897',
+        ELECTRON_RUN_AS_NODE: '1',
+      },
+      existsSyncImpl: () => true,
+      fetchImpl,
+      spawnImpl,
+      killImpl,
+      sleepImpl: () => new Promise(r => setTimeout(r, 10)),
+      log: () => {},
+    });
+
+    const ready = await sup.ensureReady();
+    expect(ready.kugou).toMatchObject({ started: true, ready: true });
+    expect(ready.netease).toMatchObject({ started: true, ready: true });
+    expect(ready.qq).toMatchObject({ started: true, ready: true });
+    expect(ready.claudio).toMatchObject({ started: true, reused: false, url: 'http://127.0.0.1:18090' });
+    expect(spawnImpl).toHaveBeenCalledTimes(4);
+
+    // 最后拉起的必须是 Claudio 服务端（等三大音源就绪后再启）
+    const claudioCall = spawned[3];
+    expect(claudioCall.args).toEqual(['--no-warnings', 'server/app.js']);
+
+    const kugouCall = spawned.find(c => c.opts.env.PORT === '33400');
+    expect(kugouCall.opts.env.KUGOU_API_PROXY).toBe('http://127.0.0.1:7897');
+    expect(kugouCall.opts.env.ELECTRON_RUN_AS_NODE).toBeUndefined();
+
+    const neteaseCall = spawned.find(c => c.opts.env.PORT === '33401');
+    expect(neteaseCall.opts.env.ENABLE_GENERAL_UNBLOCK).toBe('false');
+    expect(neteaseCall.opts.env.ELECTRON_RUN_AS_NODE).toBeUndefined();
+
+    const qqCall = spawned.find(c => c.opts.env.PORT === '33402');
+    expect(qqCall.cmd).toContain(path.join('.venv', 'bin', 'python'));
+    expect(qqCall.args[0]).toContain(path.join('scripts', 'qq-music-server.py'));
+    expect(qqCall.opts.env.HTTP_PROXY).toBeUndefined();
+    expect(qqCall.opts.env.HTTPS_PROXY).toBeUndefined();
+    expect(qqCall.opts.env.ALL_PROXY).toBeUndefined();
+    expect(qqCall.opts.env.ELECTRON_RUN_AS_NODE).toBeUndefined();
+
+    sup.stop();
+    expect(killImpl).toHaveBeenCalledTimes(4);
+  });
+
+  it('网易云/QQ 目录缺失或远程 URL 时跳过且不阻断 Claudio 启动', async () => {
+    let claudioReady = false;
+    const spawnImpl = vi.fn(() => {
+      setTimeout(() => { claudioReady = true; }, 5);
+      return { pid: 55555, killed: false, kill: vi.fn() };
+    });
+    const fetchImpl = vi.fn(async url => {
+      if (String(url).includes('/api/health') && claudioReady) return { ok: true, status: 200 };
+      throw new Error('ECONNREFUSED');
+    });
+
+    const sup = supervisor.createSupervisor({
+      projectRoot: '/workspace/Claudio',
+      port: 18091,
+      skipKugou: true,
+      env: {
+        NETEASE_API_BASE: 'http://localhost:33401',
+        QQ_API_BASE: 'https://qq.remote.example:33402',
+      },
+      existsSyncImpl: () => false,
+      fetchImpl,
+      spawnImpl,
+      killImpl: vi.fn(),
+      sleepImpl: () => new Promise(r => setTimeout(r, 10)),
+      log: () => {},
+    });
+
+    const ready = await sup.ensureReady();
+    expect(ready.netease).toEqual({ started: false, missingDir: true });
+    expect(ready.qq).toEqual({ started: false, remote: true });
+    expect(ready.claudio.started).toBe(true);
+    expect(spawnImpl).toHaveBeenCalledTimes(1);
+    sup.stop();
+  });
 });
 
 describe('desktop control bridge', () => {
-  it('发送 /api/control 约定的 command 字段并带 JSON Content-Type', () => {
+  it('发送 /api/control 约定的 command 字段并带 JSON Content-Type，且不覆写电台主持人身份', () => {
     const main = fs.readFileSync(path.resolve('desktop/main.cjs'), 'utf8');
+    expect(main).toContain("require('dotenv').config(");
     expect(main).toContain("headers: { 'Content-Type': 'application/json' }");
     expect(main).toMatch(/body: JSON\.stringify\(\{ command,/);
     expect(main).not.toMatch(/body: JSON\.stringify\(\{ action,/);
+    expect(main).not.toContain("agentName: 'Desktop Shell'");
   });
 });
 

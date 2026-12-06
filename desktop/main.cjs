@@ -1,5 +1,8 @@
 const fs = require('node:fs');
 const path = require('node:path');
+try {
+  require('dotenv').config({ path: path.resolve(__dirname, '..', '.env') });
+} catch { /* ignore when .env is unavailable */ }
 const { app, BrowserWindow, Tray, Menu, globalShortcut, ipcMain, nativeImage, screen, shell } = require('electron');
 
 if (!app) {
@@ -53,6 +56,8 @@ const verifyDumpDir = readCliArg('verify-dump');
 const serverPort = Number(readCliArg('port') || process.env.PORT || 8080);
 const explicitUrl = readCliArg('url') || process.env.CLAUDIO_SERVER_URL || '';
 const skipKugou = hasCliFlag('no-kugou') || ['1', 'true', 'yes'].includes(String(process.env.CLAUDIO_SKIP_KUGOU || '').toLowerCase());
+const skipNetease = hasCliFlag('no-netease') || ['1', 'true', 'yes'].includes(String(process.env.CLAUDIO_SKIP_NETEASE || '').toLowerCase());
+const skipQq = hasCliFlag('no-qq') || ['1', 'true', 'yes'].includes(String(process.env.CLAUDIO_SKIP_QQ || '').toLowerCase());
 
 let currentIconVariant = 'ink';
 
@@ -142,7 +147,7 @@ function sendControl(command) {
   fetch(`${baseUrl}/api/control`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ command, agentId: 'desktop-shell', agentName: 'Desktop Shell' }),
+    body: JSON.stringify({ command, source: 'desktop-shell' }),
   }).catch(() => {});
 }
 
@@ -441,6 +446,8 @@ if (!gotLock) {
       projectRoot: path.resolve(__dirname, '..'),
       port: serverPort,
       skipKugou,
+      skipNetease,
+      skipQq,
     });
     if (!explicitUrl) {
       const ready = await supervisor.ensureReady();

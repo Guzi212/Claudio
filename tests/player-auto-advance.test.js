@@ -37,4 +37,14 @@ describe('audio 自动推进与错误处理', () => {
     expect(initBody).toContain('clearAlert');
     expect(initBody).toMatch(/isTts[\s\S]{0,60}clearAlert|clearAlert[\s\S]{0,60}isTts/);
   });
+
+  it('playIndex 在等待取链前先渲染队列面板，避免取链失败提前返回时「接下来」卡在旧状态', () => {
+    const playStart = playerJs.indexOf('async function playIndex(');
+    const playSlice = playerJs.slice(playStart, playerJs.indexOf('const src = await resolveAudioSrc', playStart));
+    expect(playSlice).toContain('renderQueuePanel()');
+  });
+
+  it('播到队尾且续播池启用时，接下来计数明确提示待续播而非仅显示 0 首', () => {
+    expect(playerJs).toContain('待续播 · 续播池');
+  });
 });

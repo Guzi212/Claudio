@@ -41,7 +41,7 @@ export function mountControlRoute(app, deps = {}) {
     if (body.agentId || body.agentName) {
       const id = String(body.agentId || body.agentName).trim().slice(0, 60);
       const name = String(body.agentName || body.agentId).trim().slice(0, 60);
-      if (id) {
+      if (id && id.toLowerCase() !== 'desktop-shell') {
         runtime.activeAgent = { id, name: name || id, updatedAt: new Date().toISOString() };
       }
     }
