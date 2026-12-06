@@ -11,13 +11,16 @@ const ps1 = fs.readFileSync(path.resolve('scripts/open-player.ps1'), 'utf8');
 const pkg = JSON.parse(fs.readFileSync(path.resolve('package.json'), 'utf8'));
 
 describe('open-player.ps1 桌面启动与 WinSta0\\Default 窗口校验', () => {
-  it('只有显式传 -BaseUrl 才注入 CLAUDIO_SERVER_URL，且不污染调用方会话', () => {
+  it('只有显式传 -BaseUrl 才注入目标地址，且不污染调用方会话', () => {
     expect(ps1).toContain("$PSBoundParameters.ContainsKey('BaseUrl')");
     expect(ps1).not.toMatch(/^\s*\$env:CLAUDIO_SERVER_URL\s*=\s*\$BaseUrl/m);
+    expect(ps1).toContain('"--url=');
     expect(ps1).toContain('envMap["CLAUDIO_SERVER_URL"] = explicitBaseUrl');
   });
 
-  it('启动子进程前清除 ELECTRON_RUN_AS_NODE，并显式指定 WinSta0\\Default 桌面', () => {
+  it('优先经 Explorer 桌面 ShellExecute 持久拉起，兜底显式 WinSta0\\Default 并清除 ELECTRON_RUN_AS_NODE', () => {
+    expect(ps1).toContain('TryLaunchViaExplorerShell');
+    expect(ps1).toContain('ShellExecute');
     expect(ps1).toContain('ELECTRON_RUN_AS_NODE');
     expect(ps1).toContain('CreateProcessW');
     expect(ps1).toContain('si.lpDesktop = "WinSta0\\\\Default"');
