@@ -14,7 +14,7 @@
     "start": "node scripts/dev.js",
     "dev:app": "node --no-warnings server/app.js",
     "start:app": "node --no-warnings server/app.js",
-    "desktop": "electron desktop/main.cjs",
+    "desktop": "node scripts/launch-desktop.mjs",
     "music:import:kugou": "node scripts/import-kugou-data.js",
     "test": "vitest run",
     "test:watch": "vitest"

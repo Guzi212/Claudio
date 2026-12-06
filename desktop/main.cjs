@@ -1,6 +1,11 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { app, BrowserWindow, Tray, Menu, globalShortcut, ipcMain, nativeImage, screen, shell } = require('electron');
+
+if (!app) {
+  console.error('[desktop] Electron app API unavailable; unset ELECTRON_RUN_AS_NODE before launching desktop/main.cjs.');
+  process.exit(1);
+}
 const {
   MIN_STANDARD,
   MINI_SIZE,
@@ -79,7 +84,11 @@ function applyThemeIcons(theme) {
     }
   }
   if (tray && !tray.isDestroyed()) {
-    tray.setImage(createTrayImage(icons));
+    try {
+      tray.setImage(createTrayImage(icons));
+    } catch (err) {
+      console.warn('[desktop] failed to update tray icon:', err?.message || err);
+    }
   }
   if (windowState && windowState.theme !== validTheme) {
     windowState.theme = validTheme;
@@ -99,9 +108,21 @@ let tray = null;
 let supervisor = null;
 let baseUrl = explicitUrl || `http://127.0.0.1:${serverPort}`;
 let isQuitting = false;
+let pendingReveal = false;
 let windowState = null;
 let saveTimer = null;
 let registeredShortcuts = [];
+
+function showMainWindow({ focus = true } = {}) {
+  if (!mainWindow || mainWindow.isDestroyed()) return false;
+  if (mainWindow.isMinimized()) mainWindow.restore();
+  if (!mainWindow.isVisible()) mainWindow.show();
+  if (focus) {
+    mainWindow.moveTop();
+    mainWindow.focus();
+  }
+  return true;
+}
 
 const desktopSettings = {
   globalHotkey: 'CTRL+ALT+K',
@@ -248,11 +269,37 @@ function createWindow(icons, initialTheme) {
     },
   });
 
-  mainWindow.once('ready-to-show', () => {
+  let revealed = false;
+  let revealFallbackTimer = null;
+  const revealWindow = () => {
+    if (revealFallbackTimer) {
+      clearTimeout(revealFallbackTimer);
+      revealFallbackTimer = null;
+    }
     if (!mainWindow || mainWindow.isDestroyed()) return;
-    mainWindow.show();
-    if (windowState.isMini) {
+    const wasRevealed = revealed;
+    revealed = true;
+    pendingReveal = false;
+    showMainWindow({ focus: true });
+    if (!wasRevealed && windowState.isMini) {
       mainWindow.webContents.send('desktop:mini-changed', true);
+    }
+  };
+
+  mainWindow.once('ready-to-show', revealWindow);
+  mainWindow.webContents.once('did-finish-load', () => {
+    if (!revealed || pendingReveal) revealWindow();
+  });
+  mainWindow.webContents.once('did-fail-load', () => {
+    if (!revealed) revealWindow();
+  });
+  revealFallbackTimer = setTimeout(() => {
+    if (!revealed) revealWindow();
+  }, 4000);
+  mainWindow.once('closed', () => {
+    if (revealFallbackTimer) {
+      clearTimeout(revealFallbackTimer);
+      revealFallbackTimer = null;
     }
   });
 
@@ -286,36 +333,35 @@ function createWindow(icons, initialTheme) {
 }
 
 function createTray(icon) {
-  tray = new Tray(icon);
-  tray.setToolTip('Claudio · 私人 AI 电台');
-  const toggleShow = () => {
-    if (!mainWindow || mainWindow.isDestroyed()) return;
-    if (mainWindow.isVisible()) {
-      mainWindow.focus();
-    } else {
-      mainWindow.show();
-      mainWindow.focus();
-    }
-  };
-  tray.on('click', toggleShow);
-  tray.on('double-click', toggleShow);
+  try {
+    tray = new Tray(icon);
+    tray.setToolTip('Claudio · 私人 AI 电台');
+    const toggleShow = () => {
+      showMainWindow({ focus: true });
+    };
+    tray.on('click', toggleShow);
+    tray.on('double-click', toggleShow);
 
-  const menu = Menu.buildFromTemplate([
-    { label: '显示主窗口', click: toggleShow },
-    { label: '切换迷你模式', click: () => applyWindowMode(!windowState.isMini) },
-    { type: 'separator' },
-    { label: '播放 / 暂停', click: () => sendControl('toggle') },
-    { label: '下一首', click: () => sendControl('next') },
-    { type: 'separator' },
-    {
-      label: '退出 Claudio',
-      click: () => {
-        isQuitting = true;
-        app.quit();
+    const menu = Menu.buildFromTemplate([
+      { label: '显示主窗口', click: toggleShow },
+      { label: '切换迷你模式', click: () => applyWindowMode(!windowState.isMini) },
+      { type: 'separator' },
+      { label: '播放 / 暂停', click: () => sendControl('toggle') },
+      { label: '下一首', click: () => sendControl('next') },
+      { type: 'separator' },
+      {
+        label: '退出 Claudio',
+        click: () => {
+          isQuitting = true;
+          app.quit();
+        },
       },
-    },
-  ]);
-  tray.setContextMenu(menu);
+    ]);
+    tray.setContextMenu(menu);
+  } catch (err) {
+    console.warn('[desktop] failed to create tray icon:', err?.message || err);
+    tray = null;
+  }
 }
 
 async function runVerifyDump(targetDir) {
@@ -369,10 +415,9 @@ if (!gotLock) {
   app.quit();
 } else {
   app.on('second-instance', () => {
-    if (!mainWindow || mainWindow.isDestroyed()) return;
-    if (mainWindow.isMinimized()) mainWindow.restore();
-    mainWindow.show();
-    mainWindow.focus();
+    if (!showMainWindow({ focus: true })) {
+      pendingReveal = true;
+    }
   });
 
   ipcMain.handle('desktop:minimize', () => mainWindow?.minimize());

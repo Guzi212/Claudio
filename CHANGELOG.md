@@ -2,6 +2,7 @@
 
 ## 未发布
 
+- **修复 Windows 后台/助手会话启动桌面端无窗口、命令退出即关与托盘报错**：`scripts/open-player.ps1` 与 `npm run desktop` 优先经由 Windows Explorer 桌面 Shell COM 持久拉起（自动落入 `WinSta0\Default`、脱离瞬时命令 Job Object 且不含继承的 `ELECTRON_RUN_AS_NODE`，并保留 `WinSta0\Default` `CreateProcessW` 兜底），启动前自动清理困在隐藏桌面的无窗僵尸进程，启动后校验真实可见窗口句柄（拉不起直接报错退出，不再假成功或静默改开浏览器）；Electron 主进程补齐窗口显式唤醒兜底与托盘容错。
 - **队尾自动续播与过期直链恢复加固**：直链过期加载报错时自动强刷一次（暂停态仅静默刷新不误播）；队尾报错/取链失败、WS 瞬断漏广播、断网重连及队尾切下一首/恢复播放均正确衔接活跃续播池，并加入连续失败 3 次熔断保护。
 - **手机登录态持久化**：`claudio_session` 会话改由本地 SQLite（`state.db`）持久化保存（仅存会话哈希与令牌指纹），服务或电脑重启后 30 天内无需重新输入 token 登录；更换 `CLAUDIO_API_TOKEN` 后旧会话自动失效。
 - **移除旧 `internal` 选歌模式**：不再支持旧 `internal` 模式的内置选歌、开机推荐和定时推歌，选歌交给外部 Agent；此前配置为 `internal` 的用户启动时会收到提示并自动按 `external` 模式运行。
