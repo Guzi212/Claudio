@@ -1,0 +1,105 @@
+// 播放异常恢复与队尾续播容错决策（纯函数，便于单测）。
+
+export const MAX_CONSECUTIVE_AUTO_FAILURES = 3;
+
+function defaultTrackKey(track) {
+  if (!track || typeof track !== 'object') return '';
+  if (track.kugouId) return `id:${track.kugouId}`;
+  if (track.audioUrl) return `url:${track.audioUrl}`;
+  return `t:${track.title || ''}\0${track.artist || ''}`;
+}
+
+// 单曲加载/取链失败时的恢复策略：
+// 1. 尚有可解析 ID 且本轮未刷新过 → 先强刷一次直链（解决暂停过久/跨天直链过期）；
+// 2. 非自动播放（例如暂停态预加载触发 error）→ 禁止自动切歌或续播，保持暂停并提示；
+// 3. 连续自动失败达到上限 → 熔断止损，避免断网或上游故障时无限循环；
+// 4. 非队尾 → 跳下一首；
+// 5. 队尾且续播池启用（非手机独立模式）→ 上报队尾结束触发续播；否则停下提示。
+export function planTrackFailure({
+  index = 0,
+  queueLength = 0,
+  hasResolvableId = false,
+  alreadyRefreshed = false,
+  continuePoolActive = false,
+  standalone = false,
+  autoplay = true,
+  consecutiveFailures = 0,
+} = {}) {
+  const failures = Number.isFinite(consecutiveFailures) && consecutiveFailures >= 0
+    ? Math.trunc(consecutiveFailures)
+    : 0;
+  if (hasResolvableId && !alreadyRefreshed) {
+    return { action: 'refresh', nextFailures: failures };
+  }
+  const nextFailures = failures + 1;
+  if (!autoplay) {
+    return { action: 'stop', nextFailures };
+  }
+  if (failures >= MAX_CONSECUTIVE_AUTO_FAILURES) {
+    return { action: 'stop', nextFailures };
+  }
+  if (queueLength > 0 && index < queueLength - 1) {
+    return { action: 'next', nextFailures };
+  }
+  if (queueLength > 0 && !standalone && continuePoolActive) {
+    return { action: 'continue-end', nextFailures };
+  }
+  return { action: 'stop', nextFailures };
+}
+
+// bootCurrent / syncFromServer 合并服务端进度：
+// 换曲或绝对位置变化时直接采用服务端新曲进度（例如续播新曲的 0），避免把旧曲进度带到新歌；
+// 仅在同一首曲目未变时保留较大的进度值。
+export function resolveBootProgress({
+  prevQueueLength = 0,
+  prevAbsoluteIndex = -1,
+  prevTrackKey = '',
+  nextQueueLength = 0,
+  nextAbsoluteIndex = -1,
+  nextTrackKey = '',
+  localProgress = 0,
+  apiProgress = 0,
+} = {}) {
+  const safeApi = Number.isFinite(apiProgress) && apiProgress > 0 ? apiProgress : 0;
+  const safeLocal = Number.isFinite(localProgress) && localProgress > 0 ? localProgress : 0;
+  const sameTrack = prevQueueLength > 0
+    && nextQueueLength > 0
+    && prevAbsoluteIndex === nextAbsoluteIndex
+    && Boolean(prevTrackKey)
+    && prevTrackKey === nextTrackKey;
+  if (!sameTrack) return safeApi;
+  return safeApi > safeLocal ? safeApi : safeLocal;
+}
+
+// 队尾上报 /api/runtime/state 后的客户端兜底决策：
+// - 网络失败/无响应 → 重试；
+// - 服务端已续播但本端尚未切到新位置 → 回拉 /api/now（兜底 WS 瞬断漏广播）；
+// - 返回 stale → 回拉 /api/now 对齐服务端状态。
+export function shouldFallbackSyncAfterEndReport(response, localPos = {}) {
+  if (!response || response.ok === false) {
+    return { retry: true, sync: false };
+  }
+  const localIndex = Number.isFinite(localPos.index) ? localPos.index : 0;
+  const localOffset = Number.isFinite(localPos.offset) ? localPos.offset : 0;
+  const localAbs = localIndex + localOffset;
+  if (response.continued === true) {
+    const targetIndex = Number.isFinite(response.index) ? response.index : 0;
+    const targetOffset = Number.isFinite(response.queueOffset) ? response.queueOffset : 0;
+    return { retry: false, sync: localAbs !== targetIndex + targetOffset };
+  }
+  if (response.stale === true) {
+    return { retry: false, sync: true };
+  }
+  return { retry: false, sync: false };
+}
+
+// WS 重连后核对是否有未送达的队尾结束上报：服务端仍停在同一首队尾曲目时补报一次。
+export function shouldFlushPendingEnd(pending, remote, trackKeyFn = defaultTrackKey) {
+  if (!pending || !remote || !Array.isArray(remote.queue) || !remote.queue.length) return false;
+  const idx = Number.isFinite(remote.index) ? remote.index : 0;
+  if (idx < remote.queue.length - 1) return false;
+  const abs = idx + (remote.queueOffset || 0);
+  if (abs !== pending.absoluteIndex) return false;
+  const key = trackKeyFn(remote.queue[idx]);
+  return Boolean(key) && key === pending.trackKey;
+}

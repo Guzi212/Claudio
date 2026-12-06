@@ -49,6 +49,7 @@ export function mountControlRoute(app, deps = {}) {
       command: body.command,
       value: body.value,
       arg: body.value,
+      db,
     });
     if (!result.ok) {
       res.status(result.status || 400).json(result);
