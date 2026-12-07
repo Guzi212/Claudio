@@ -1,16 +1,31 @@
+// @ts-check
 // 音乐源 Provider 抽象基类与公共工具
+/** @typedef {import('../../../types/contracts.js').ProviderName} ProviderName */
+/** @typedef {import('../../../types/contracts.js').MusicProviderMode} MusicProviderMode */
+/** @typedef {import('../../../types/contracts.js').DecodedTrackId} DecodedTrackId */
 
-export const PROVIDER_NAMES = ['kugou', 'netease', 'qq'];
-export const MUSIC_PROVIDER_MODES = ['multi', ...PROVIDER_NAMES];
+/** @type {readonly ProviderName[]} */
+export const PROVIDER_NAMES = Object.freeze(['kugou', 'netease', 'qq']);
+/** @type {readonly MusicProviderMode[]} */
+export const MUSIC_PROVIDER_MODES = Object.freeze(['multi', ...PROVIDER_NAMES]);
 
+/**
+ * @param {unknown} raw
+ * @param {{ allowMulti?: boolean }} [opts]
+ * @returns {MusicProviderMode | ''}
+ */
 export function normalizeProviderName(raw, { allowMulti = false } = {}) {
   const v = String(raw || '').trim().toLowerCase();
   if (!v) return '';
   if (v === 'qqmusic' || v === 'qq_music') return 'qq';
   if (v === 'neteasecloud' || v === 'wy' || v === 'ncm') return 'netease';
   if (v === 'kg') return 'kugou';
-  if (allowMulti && MUSIC_PROVIDER_MODES.includes(v)) return v;
-  if (!allowMulti && PROVIDER_NAMES.includes(v)) return v;
+  if (allowMulti && /** @type {readonly string[]} */ (MUSIC_PROVIDER_MODES).includes(v)) {
+    return /** @type {MusicProviderMode} */ (v);
+  }
+  if (!allowMulti && /** @type {readonly string[]} */ (PROVIDER_NAMES).includes(v)) {
+    return /** @type {ProviderName} */ (v);
+  }
   return '';
 }
 
@@ -18,6 +33,9 @@ export function normalizeProviderName(raw, { allowMulti = false } = {}) {
  * 为跨平台曲目构造不与酷狗 hash 冲突的统一 ID：
  * - kugou 保持原始 hash（兼容既有播放历史 / 收藏 / 队列）
  * - netease / qq 加平台前缀（如 netease:123456、qq:003w2xz20QlUZt）
+ * @param {unknown} provider
+ * @param {unknown} rawId
+ * @returns {string}
  */
 export function encodeTrackId(provider, rawId) {
   const p = normalizeProviderName(provider);
@@ -28,6 +46,11 @@ export function encodeTrackId(provider, rawId) {
   return `${p}:${id}`;
 }
 
+/**
+ * @param {unknown} idOrHash
+ * @param {unknown} [explicitProvider]
+ * @returns {DecodedTrackId}
+ */
 export function decodeTrackId(idOrHash, explicitProvider = '') {
   const raw = String(idOrHash ?? '').trim();
   for (const name of PROVIDER_NAMES) {
@@ -39,7 +62,7 @@ export function decodeTrackId(idOrHash, explicitProvider = '') {
       };
     }
   }
-  const explicit = normalizeProviderName(explicitProvider);
+  const explicit = /** @type {ProviderName | ''} */ (normalizeProviderName(explicitProvider));
   return {
     provider: explicit || 'kugou',
     rawId: raw,

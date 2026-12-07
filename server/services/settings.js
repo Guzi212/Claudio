@@ -1,6 +1,10 @@
+// @ts-check
 import { dbApi } from '../db.js';
 import { normalizeProviderName } from './providers/base.js';
 
+/** @typedef {import('../../types/contracts.js').SettingKey} SettingKey */
+
+/** @type {readonly SettingKey[]} */
 export const KEYS = [
   'adaptive_volume_enabled',
   'volume_safe_max',
@@ -20,6 +24,7 @@ export const KEYS = [
   'music_provider',
 ];
 
+/** @type {Partial<Record<SettingKey, string>>} */
 export const DEFAULTS = {
   adaptive_volume_enabled: 'true',
   volume_safe_max: '85',
@@ -33,18 +38,22 @@ export const DEFAULTS = {
   music_provider: 'multi',
 };
 
+/** @type {Set<string>} */
 const SENSITIVE = new Set(['openweather_api_key', 'fish_api_key']);
 
+/** @param {string} key */
 function envNamesFor(key) {
   return [key.toUpperCase()];
 }
 
+/** @param {string} key */
 export function isSensitive(key) {
   return SENSITIVE.has(key);
 }
 
+/** @param {string} key */
 export function get(key) {
-  if (!KEYS.includes(key)) return '';
+  if (!/** @type {readonly string[]} */ (KEYS).includes(key)) return '';
   const pref = dbApi.getPref(key);
   if (pref != null && pref !== '') return pref;
   for (const name of envNamesFor(key)) {
@@ -54,9 +63,10 @@ export function get(key) {
   return '';
 }
 
+/** @param {string} key */
 export function getWithDefault(key) {
   const val = get(key);
-  return val !== '' ? val : (DEFAULTS[key] ?? '');
+  return val !== '' ? val : (DEFAULTS[/** @type {SettingKey} */ (key)] ?? '');
 }
 
 export function getBoolean(key, fallback = false) {
@@ -80,8 +90,12 @@ export function getAll() {
   return out;
 }
 
+/**
+ * @param {string} key
+ * @param {unknown} value
+ */
 export function set(key, value) {
-  if (!KEYS.includes(key)) {
+  if (!/** @type {readonly string[]} */ (KEYS).includes(key)) {
     throw new Error(`unknown setting key: ${key}`);
   }
   if (value === '' || value == null) {

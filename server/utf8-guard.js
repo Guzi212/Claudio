@@ -1,17 +1,25 @@
+// @ts-check
 // UTF-8 乱码挡板：Windows curl --data 直接嵌中文时按 GBK 编码，
-// Express 按 UTF-8 解析会产出 U+FFFD (�)，歌名/专辑烂成乱码、cover 静默丢。
-// 见 docs/dev-plan「输入校验加固」。
+// Express 按 UTF-8 解析会产出 U+FFFD，歌名/专辑烂成乱码、cover 静默丢。
 
-const MOJIBAKE = '�';
+const MOJIBAKE = '\uFFFD';
 
-// title/artist/album 任一字段含 U+FFFD → 返回字段名（判 400），否则 null。
+/**
+ * title/artist/album 任一字段含 U+FFFD → 返回字段名（判 400），否则 null。
+ * @param {Record<string, unknown>} [track]
+ * @returns {'title' | 'artist' | 'album' | null}
+ */
 export function mojibakeField(track = {}) {
-  for (const key of ['title', 'artist', 'album']) {
-    if (String(track[key] ?? '').includes(MOJIBAKE)) return key;
+  for (const key of /** @type {const} */ (['title', 'artist', 'album'])) {
+    if (String(track?.[key] ?? '').includes(MOJIBAKE)) return key;
   }
   return null;
 }
 
+/**
+ * @param {string} field
+ * @returns {{ ok: false, error: string }}
+ */
 export function mojibakeError(field) {
   return {
     ok: false,

@@ -1,0 +1,16 @@
+#!/bin/sh
+# 机械化拦截：禁止直接在 main 分支提交、校验任务分支命名规范，并执行仓库静态守卫。
+
+if [ "${CLAUDIO_ALLOW_MAIN_COMMIT:-0}" != "1" ]; then
+  BRANCH="$(git symbolic-ref --quiet --short HEAD 2>/dev/null || true)"
+  if [ "$BRANCH" = "main" ]; then
+    echo "❌ pre-commit: 禁止直接在 main 分支提交，请使用独立 git worktree 与 feat/* 或 fix/* 分支。" >&2
+    exit 1
+  fi
+  if [ -n "$BRANCH" ] && ! printf '%s\n' "$BRANCH" | grep -Eq '^(feat|fix|docs|chore|refactor|test)/[a-z0-9._-]+$'; then
+    echo "❌ pre-commit: 分支名 '$BRANCH' 不符合规范（要求 feat|fix|docs|chore|refactor|test/<小写连字符>）。" >&2
+    exit 1
+  fi
+fi
+
+node scripts/lint-repo.mjs
