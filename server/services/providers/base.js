@@ -15,6 +15,7 @@ export const MUSIC_PROVIDER_MODES = Object.freeze(['multi', ...PROVIDER_NAMES]);
  * @returns {MusicProviderMode | ''}
  */
 export function normalizeProviderName(raw, { allowMulti = false } = {}) {
+  if (raw != null && typeof raw !== 'string') return '';
   const v = String(raw || '').trim().toLowerCase();
   if (!v) return '';
   if (v === 'qqmusic' || v === 'qq_music') return 'qq';

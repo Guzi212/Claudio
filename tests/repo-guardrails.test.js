@@ -139,7 +139,7 @@ describe('repository mechanical guardrails (replaces prose rules)', () => {
       expect(lintRepo({ rootDir: dir })).toEqual({ ok: true, errors: [] });
 
       // 1. 本机绝对路径泄露
-      fs.writeFileSync(path.join(dir, 'README.md'), 'Run "D:\\Claude code\\works\\Claudio\\scripts\\open-player.ps1"\n');
+      fs.writeFileSync(path.join(dir, 'README.md'), 'Run "C:\\Users\\alice\\Claudio\\scripts\\open-player.ps1"\n');
       let res = lintRepo({ rootDir: dir });
       expect(res.ok).toBe(false);
       expect(res.errors.some(e => e.includes('windows-local-path'))).toBe(true);
@@ -192,8 +192,30 @@ describe('repository mechanical guardrails (replaces prose rules)', () => {
       fs.writeFileSync(path.join(dir, 'server/claude.js'), 'export default {};\n');
       res = lintRepo({ rootDir: dir });
       expect(res.errors.some(e => e.includes('[external-only-brain]'))).toBe(true);
+      fs.unlinkSync(path.join(dir, 'server/claude.js'));
+
+      // 7. 测试文件直接写 process.env 未清理（复现失误沉淀）
+      fs.mkdirSync(path.join(dir, 'tests'), { recursive: true });
+      fs.writeFileSync(path.join(dir, 'tests/leak.test.js'), "process.env.LEAKED_TEST_VAR = '1';\n");
+      res = lintRepo({ rootDir: dir });
+      expect(res.errors.some(e => e.includes('[test-env-hygiene]') && e.includes('LEAKED_TEST_VAR'))).toBe(true);
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  it('边界工具对非字符串 provider 与非对象曲目输入具备防御性（复现失误沉淀）', async () => {
+    const { normalizeProviderName } = await import('../server/services/providers/base.js');
+    const { mojibakeField } = await import('../server/utf8-guard.js');
+
+    expect(normalizeProviderName([], { allowMulti: true })).toBe('');
+    expect(normalizeProviderName({}, { allowMulti: true })).toBe('');
+    expect(normalizeProviderName(123, { allowMulti: true })).toBe('');
+    expect(normalizeProviderName('wy', { allowMulti: true })).toBe('netease');
+
+    expect(mojibakeField(null)).toBeNull();
+    expect(mojibakeField('raw-string')).toBeNull();
+    expect(mojibakeField(['arr'])).toBeNull();
+    expect(mojibakeField({ title: '晴\uFFFD天' })).toBe('title');
   });
 });

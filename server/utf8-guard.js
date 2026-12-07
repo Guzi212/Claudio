@@ -6,12 +6,14 @@ const MOJIBAKE = '\uFFFD';
 
 /**
  * title/artist/album 任一字段含 U+FFFD → 返回字段名（判 400），否则 null。
- * @param {Record<string, unknown>} [track]
+ * @param {unknown} [track]
  * @returns {'title' | 'artist' | 'album' | null}
  */
 export function mojibakeField(track = {}) {
+  if (!track || typeof track !== 'object' || Array.isArray(track)) return null;
+  const obj = /** @type {Record<string, unknown>} */ (track);
   for (const key of /** @type {const} */ (['title', 'artist', 'album'])) {
-    if (String(track?.[key] ?? '').includes(MOJIBAKE)) return key;
+    if (String(obj[key] ?? '').includes(MOJIBAKE)) return key;
   }
   return null;
 }

@@ -7,7 +7,8 @@ import { fileURLToPath } from 'node:url';
 import { computeSwShellDigest, parseSwShellEntries } from './stamp-sw-cache.mjs';
 
 const FORBIDDEN_LOCKFILES = ['pnpm-lock.yaml', 'yarn.lock', 'bun.lockb', 'bun.lock'];
-const FORBIDDEN_ROOT_FILES = ['CONTEXT.md', '.mcp.json', 'state.db', 'docs/devlog.md'];
+const FORBIDDEN_DISK_FILES = ['CONTEXT.md', 'docs/devlog.md'];
+const FORBIDDEN_TRACKED_FILES = ['.mcp.json', 'state.db'];
 const FORBIDDEN_INTERNAL_BRAIN_PATHS = ['server/claude.js', 'server/scheduler.js', 'server/dj'];
 const FORBIDDEN_PACKAGES = ['@anthropic-ai/sdk', 'openai'];
 const EXPECTED_THEMES = ['auto', 'light', 'dark', 'pixel'];
@@ -21,7 +22,7 @@ const TEXT_SCAN_EXTS = new Set([
 const PERSONAL_TRACE_PATTERNS = [
   {
     name: 'windows-local-path',
-    re: /\b[A-Za-z]:\\(?:Users|Claude code|works)\\[^\s"'`<>]+/g,
+    re: /\b[A-Za-z]:\\(?:Users|works|[A-Za-z0-9_ -]+\\works)\\[^\s"'`<>]+/gi,
   },
   {
     name: 'macos-user-path',
@@ -137,10 +138,15 @@ export function lintRepo({ rootDir = path.resolve(path.dirname(fileURLToPath(imp
     }
   }
 
-  // 2. 禁止入库的本地状态、敏感配置与死文档检查
-  for (const badRel of FORBIDDEN_ROOT_FILES) {
+  // 2. 禁止入库的本地状态、敏感配置与死文档检查（.gitignore 已忽略的本地运行时 state.db/.mcp.json 仅拦截入库，不误伤本地 dev）
+  for (const badRel of FORBIDDEN_DISK_FILES) {
     if (fs.existsSync(path.join(rootDir, badRel)) || files.includes(badRel)) {
       errors.push(`[no-forbidden-files] Forbidden file present: ${badRel}`);
+    }
+  }
+  for (const badTracked of FORBIDDEN_TRACKED_FILES) {
+    if (files.includes(badTracked)) {
+      errors.push(`[no-forbidden-files] Forbidden runtime/secret file tracked in repo: ${badTracked}`);
     }
   }
   for (const rel of files) {
@@ -319,6 +325,25 @@ export function lintRepo({ rootDir = path.resolve(path.dirname(fileURLToPath(imp
     const clSrc = fs.readFileSync(changelogPath, 'utf8');
     if (!/^##\s+未发布(?:\s|$)/m.test(clSrc) || !/^##\s+v\d+\.\d+\.\d+\s+—\s+\d{4}-\d{2}-\d{2}(?:\s|$)/m.test(clSrc)) {
       errors.push('[changelog-format] CHANGELOG.md must retain "## 未发布" and "## vX.Y.Z — YYYY-MM-DD" sections.');
+    }
+  }
+
+  // 10. 测试文件环境变量污染守卫（源自 9 副本盲测中 5/9 复现的 process.env 泄露缺陷）
+  for (const rel of files) {
+    if (!rel.startsWith('tests/') || !rel.endsWith('.test.js') || rel === 'tests/repo-guardrails.test.js') continue;
+    const abs = path.join(rootDir, rel);
+    if (!fs.existsSync(abs)) continue;
+    const testSrc = fs.readFileSync(abs, 'utf8');
+    const assignedKeys = new Set([...testSrc.matchAll(/\bprocess\.env\.([A-Z0-9_]+)\s*=/g)].map(m => m[1]));
+    for (const envKey of assignedKeys) {
+      const hasCleanup = testSrc.includes(`delete process.env.${envKey}`)
+        || testSrc.includes('unstubAllEnvs')
+        || /delete\s+process\.env\[/.test(testSrc)
+        || /process\.env\s*=\s*\{?\s*\.\.\./.test(testSrc)
+        || /\b(?:orig|prev|saved|old)[A-Za-z0-9_]*\b/.test(testSrc);
+      if (!hasCleanup) {
+        errors.push(`[test-env-hygiene] ${rel} mutates process.env.${envKey} without teardown cleanup (use vi.stubEnv + vi.unstubAllEnvs or delete process.env.${envKey} in afterEach/finally).`);
+      }
     }
   }
 
