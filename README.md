@@ -201,33 +201,22 @@ npm run dev:app
 ## 验证（end-to-end）
 
 - [ ] 控制台显示 `KuGou login OK` 与 `listening on 127.0.0.1:8080`
-- [ ] 浏览器加载 PWA。允许自动播放时会直接出声；只有浏览器拒绝时才出现「点击开声」（Chrome 要用 `scripts/open-player.ps1` 打开，见下）
+- [ ] 运行 `npm run desktop`（或 `scripts\open-player.ps1`）拉起独立桌面窗口，或浏览器打开 PWA（浏览器拦截自动播放时点一次「点击开声」）
 - [ ] `POST /api/queue/external` 点一首歌，页面开始播，串场面板显示 `say`
 - [ ] 无续播池时队尾停下；设置续播池后，最后一首自然结束会自动续播
-- [ ] 控制台 `npm test` 全绿
+- [ ] 控制台 `npm run check` 全绿
 
-## 用哪个浏览器打开播放页
+## 桌面窗口与浏览器自动播放
 
-统一用 **Chrome**。但 Chrome 默认的 autoplay policy 会拒绝没有用户手势的有声自动播放，`play()` 抛 `NotAllowedError`，媒体元素连数据都不开始拉（`audio.readyState` 一直是 0、`networkState` 1-2）。这不是代理或 Range 的问题——同一个 `/api/proxy` URL 用 `curl` 拿到的是 206 + `audio/mpeg`。
-
-所以打开播放页时带上 `--autoplay-policy=no-user-gesture-required`，Chrome 就和 Edge 一样打开即播：
+推荐使用 Electron 独立桌面窗口（自动拉起/复用三音源服务与主服务，支持标准窗、置顶迷你窗与收进托盘）：
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File "D:\Claude code\works\Claudio\scripts\open-player.ps1"
+npm run desktop
+# 或 PowerShell 启动脚本：
+powershell -ExecutionPolicy Bypass -File scripts\open-player.ps1
 ```
 
-脚本默认用 app 模式（无地址栏）和独立 profile（`%LOCALAPPDATA%\Claudio\chrome-profile`），不碰日常 Chrome 配置。要普通标签页加 `-Tab`。
-
-不这么启动也不会坏：页面在 `play()` 被拒时会显示「点击开声」遮罩，点一下就能播。只是不点就不出声。
-
-## 断线重连
-
-页面和 `/stream` 之间是长连的 WebSocket。socket 断了（服务重启、休眠唤醒、切网）页面会按 1s → 2s → 4s … 最多 30s 退避重连，并在重连成功后拉一次 `/api/now` 把断线期间漏掉的队列补回来。页面回到前台、网络恢复、从 bfcache 回来时也会立刻补一次连接。不需要手动刷新。
-
-## 调试小技巧
-
-- `state.db` 是 SQLite。装 [DB Browser for SQLite](https://sqlitebrowser.org/) 直接看 `messages` / `plays` / `feedback` / `unmatched` / `prefs` 表
-- 酷狗匹配不到的歌都在 `unmatched` 表里
+若直接在 Chrome 打开 `http://127.0.0.1:8080`，浏览器默认策略在首次无手势时会显示「点击开声」遮罩，点一下即恢复出声。
 
 ## 监听地址与鉴权
 
@@ -266,7 +255,7 @@ http://127.0.0.1:8080/?token=你的令牌
 3. 成功后用 `history.replaceState` 把地址栏里的 `token` 去掉，`view` 之类的其它参数还在。
 4. 之后同一站点上的 `fetch`、`<audio>`、WebSocket 都会带上这个 cookie。
 
-会话记在进程内存里。Claudio 重启后要再打开一次带 `?token=` 的地址。`SameSite=Strict` 让别的网站带不走这张 cookie。不要把带 token 的地址转给别人；它只在地址栏里待到换 cookie 完成。
+会话哈希与令牌指纹持久化保存在本地 SQLite `state.db` 中（30 天有效），服务或电脑重启后无需重新输入 token；更换 `CLAUDIO_API_TOKEN` 后旧会话自动失效。`SameSite=Strict` 让别的网站带不走这张 cookie。不要把带 token 的地址转给别人；它只在地址栏里待到换 cookie 完成。
 
 `CLAUDIO_API_TOKEN` 留空且开关关闭时，非回环请求一律 401。要让另一台机器上的 bot 调用：
 
@@ -628,38 +617,5 @@ rules:
 ```
 
 音频 CDN 如果还有别的主机名，从 Claudio 日志里的直链补上同样的规则。
-
-## 目录
-
-```
-.
-├── server/                    # Node 后端
-│   ├── app.js                 # Express + WS + 音频代理
-│   ├── router.js              # intent 分流
-│   ├── db.js                  # node:sqlite 包装
-│   └── services/
-│       ├── music.js           # 多源编排（搜索并行 / 点歌回落）
-│       ├── providers/         # Kugou / Netease / QQ Music provider
-│       ├── kugou.js           # search / song_url / lyric
-│       └── kugou-login.js     # cookie 自动续约
-├── scripts/
-│   ├── dev.js                 # 一键拉起多上游 + Claudio
-│   └── qq-music-server.py     # QQMusicApi 异步 HTTP wrapper
-├── pwa/                       # Progressive Web App
-│   ├── index.html
-│   ├── app.js
-│   ├── styles.css
-│   ├── sw.js                  # service worker（改壳资源要升 CACHE 版本）
-│   ├── manifest.json
-│   ├── views/ components/     # 各视图和歌词等组件
-│   └── assets/ink/            # 水墨背景、宣纸纹理、Grokbot 头像、图标
-├── user/
-│   ├── taste.md               # 你的品味语料（填我）
-│   └── routines.md            # 你的日常节奏（可填）
-├── tests/                     # vitest
-├── state.db                   # SQLite（首次启动自动建）
-├── .env.example
-└── package.json
-```
 
 许可证：MIT，见 LICENSE

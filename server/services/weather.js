@@ -37,8 +37,10 @@ function getKey() {
   return getSetting('openweather_api_key') || '';
 }
 
+export const DEFAULT_WEATHER_CITY = 'Shanghai';
+
 function getCity() {
-  return getSetting('openweather_city') || 'Changsha';
+  return getSetting('openweather_city') || DEFAULT_WEATHER_CITY;
 }
 
 function client() {
@@ -95,7 +97,7 @@ async function resolveOpenMeteoCity() {
   if (preset) return preset;
 
   const res = await openMeteoGeoClient().get('/search', {
-    params: { name: baseName || 'Changsha', count: 1, language: 'zh', format: 'json' },
+    params: { name: baseName || DEFAULT_WEATHER_CITY, count: 1, language: 'zh', format: 'json' },
   });
   const hit = Array.isArray(res.data?.results) ? res.data.results[0] : null;
   if (!hit || !Number.isFinite(hit.latitude) || !Number.isFinite(hit.longitude)) return null;

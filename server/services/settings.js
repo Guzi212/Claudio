@@ -1,6 +1,12 @@
+// @ts-check
 import { dbApi } from '../db.js';
 import { normalizeProviderName } from './providers/base.js';
 
+/** @typedef {import('../../types/contracts.js').SettingKey} SettingKey */
+/** @typedef {{ getPref?: (k: string) => unknown, setPref?: (k: string, v: string) => unknown, delPref?: (k: string) => unknown }} SettingsDb */
+/** @typedef {{ db?: SettingsDb, env?: NodeJS.ProcessEnv | Record<string, string | undefined> }} SettingsScope */
+
+/** @type {readonly SettingKey[]} */
 export const KEYS = [
   'adaptive_volume_enabled',
   'volume_safe_max',
@@ -20,6 +26,7 @@ export const KEYS = [
   'music_provider',
 ];
 
+/** @type {Partial<Record<SettingKey, string>>} */
 export const DEFAULTS = {
   adaptive_volume_enabled: 'true',
   volume_safe_max: '85',
@@ -33,59 +40,89 @@ export const DEFAULTS = {
   music_provider: 'multi',
 };
 
+/** @type {Set<string>} */
 const SENSITIVE = new Set(['openweather_api_key', 'fish_api_key']);
 
+/** @param {string} key */
 function envNamesFor(key) {
   return [key.toUpperCase()];
 }
 
+/** @param {string} key */
 export function isSensitive(key) {
   return SENSITIVE.has(key);
 }
 
-export function get(key) {
-  if (!KEYS.includes(key)) return '';
-  const pref = dbApi.getPref(key);
-  if (pref != null && pref !== '') return pref;
+/**
+ * @param {string} key
+ * @param {SettingsScope} [scope]
+ */
+export function get(key, { db = dbApi, env = process.env } = {}) {
+  if (!/** @type {readonly string[]} */ (KEYS).includes(key)) return '';
+  const pref = db?.getPref?.(key);
+  if (pref != null && pref !== '') return String(pref);
   for (const name of envNamesFor(key)) {
-    const env = process.env[name];
-    if (env != null && env !== '') return env;
+    const val = env?.[name];
+    if (val != null && val !== '') return val;
   }
   return '';
 }
 
-export function getWithDefault(key) {
-  const val = get(key);
-  return val !== '' ? val : (DEFAULTS[key] ?? '');
+/**
+ * @param {string} key
+ * @param {SettingsScope} [scope]
+ */
+export function getWithDefault(key, scope = {}) {
+  const val = get(key, scope);
+  return val !== '' ? val : (DEFAULTS[/** @type {SettingKey} */ (key)] ?? '');
 }
 
-export function getBoolean(key, fallback = false) {
-  const raw = String(get(key) || '').trim().toLowerCase();
+/**
+ * @param {string} key
+ * @param {boolean} [fallback]
+ * @param {SettingsScope} [scope]
+ */
+export function getBoolean(key, fallback = false, scope = {}) {
+  const raw = String(get(key, scope) || '').trim().toLowerCase();
   if (!raw) return fallback;
   if (raw === '1' || raw === 'true' || raw === 'on' || raw === 'yes') return true;
   if (raw === '0' || raw === 'false' || raw === 'off' || raw === 'no') return false;
   return fallback;
 }
 
-export function getNumber(key, fallback = 0) {
-  const raw = get(key);
+/**
+ * @param {string} key
+ * @param {number} [fallback]
+ * @param {SettingsScope} [scope]
+ */
+export function getNumber(key, fallback = 0, scope = {}) {
+  const raw = get(key, scope);
   if (raw === '') return fallback;
   const n = Number(raw);
   return Number.isFinite(n) ? n : fallback;
 }
 
-export function getAll() {
+/**
+ * @param {SettingsScope} [scope]
+ */
+export function getAll(scope = {}) {
+  /** @type {Record<string, string>} */
   const out = {};
-  for (const k of KEYS) out[k] = get(k);
+  for (const k of KEYS) out[k] = get(k, scope);
   return out;
 }
 
-export function set(key, value) {
-  if (!KEYS.includes(key)) {
+/**
+ * @param {string} key
+ * @param {unknown} value
+ * @param {{ db?: SettingsDb }} [scope]
+ */
+export function set(key, value, { db = dbApi } = {}) {
+  if (!/** @type {readonly string[]} */ (KEYS).includes(key)) {
     throw new Error(`unknown setting key: ${key}`);
   }
   if (value === '' || value == null) {
-    dbApi.delPref(key);
+    db?.delPref?.(key);
     return;
   }
   let nextValue = String(value);
@@ -96,7 +133,7 @@ export function set(key, value) {
     }
     nextValue = normalized;
   }
-  dbApi.setPref(key, nextValue);
+  db?.setPref?.(key, nextValue);
 }
 
 export default { KEYS, DEFAULTS, getAll, get, getWithDefault, getBoolean, getNumber, set, isSensitive };

@@ -178,17 +178,26 @@ describe('services/kugou', () => {
   });
 
   it('本机 KuGouMusicApi 不走 KUGOU_PROXY', async () => {
+    const origProxy = process.env.KUGOU_PROXY;
+    const origBase = process.env.KUGOU_API_BASE;
     process.env.KUGOU_PROXY = 'http://127.0.0.1:7890';
     process.env.KUGOU_API_BASE = 'http://127.0.0.1:3000';
-    const create = vi.fn(() => ({
-      get: vi.fn(async () => ({ data: {} })),
-      post: vi.fn(),
-    }));
-    vi.doMock('axios', () => ({ default: { create } }));
-    vi.doMock('../server/db.js', () => ({ dbApi: { getPref: () => '' } }));
-    const { search } = await import('../server/services/kugou.js');
-    await search({ title: '晴天' });
-    expect(create.mock.calls[0][0].proxy).toBe(false);
+    try {
+      const create = vi.fn(() => ({
+        get: vi.fn(async () => ({ data: {} })),
+        post: vi.fn(),
+      }));
+      vi.doMock('axios', () => ({ default: { create } }));
+      vi.doMock('../server/db.js', () => ({ dbApi: { getPref: () => '' } }));
+      const { search } = await import('../server/services/kugou.js');
+      await search({ title: '晴天' });
+      expect(create.mock.calls[0][0].proxy).toBe(false);
+    } finally {
+      if (origProxy === undefined) delete process.env.KUGOU_PROXY;
+      else process.env.KUGOU_PROXY = origProxy;
+      if (origBase === undefined) delete process.env.KUGOU_API_BASE;
+      else process.env.KUGOU_API_BASE = origBase;
+    }
   });
 
   it('playlist/add 用 type=0 新建歌单', async () => {

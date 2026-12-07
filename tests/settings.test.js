@@ -109,4 +109,24 @@ describe('services/settings', () => {
     expect(isSensitive('openweather_city')).toBe(false);
     expect(isSensitive('fish_voice_id')).toBe(false);
   });
+
+  it('支持显式注入隔离 { db, env }，不会串读全局 dbApi 或 process.env', async () => {
+    mem.set('openweather_city', 'GlobalDbCity');
+    process.env.OPENWEATHER_CITY = 'GlobalEnvCity';
+    const localMap = new Map();
+    const isolatedDb = {
+      getPref: k => localMap.get(k) ?? null,
+      setPref: (k, v) => localMap.set(k, String(v)),
+      delPref: k => localMap.delete(k),
+    };
+    const isolatedEnv = {};
+
+    const { get, getWithDefault, set } = await import('../server/services/settings.js');
+    expect(get('openweather_city', { db: isolatedDb, env: isolatedEnv })).toBe('');
+    expect(getWithDefault('music_provider', { db: isolatedDb, env: isolatedEnv })).toBe('multi');
+
+    set('openweather_city', 'IsolatedCity', { db: isolatedDb });
+    expect(get('openweather_city', { db: isolatedDb, env: isolatedEnv })).toBe('IsolatedCity');
+    expect(mem.get('openweather_city')).toBe('GlobalDbCity');
+  });
 });

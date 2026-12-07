@@ -32,7 +32,7 @@ describe('services/weather', () => {
     expect(typeof mod.getNext24h).toBe('function');
   });
 
-  it('没设 OPENWEATHER_API_KEY 时自动走免 key 的 Open-Meteo（默认长沙）', async () => {
+  it('没设 OPENWEATHER_API_KEY 时自动走免 key 的 Open-Meteo（默认上海）', async () => {
     mockGet
       .mockResolvedValueOnce({
         data: {
@@ -60,7 +60,7 @@ describe('services/weather', () => {
       condition: '毛毛雨',
       icon: '09d',
       humidity: 97,
-      city: 'Changsha',
+      city: 'Shanghai',
     });
     const next24 = await getNext24h();
     expect(next24).toEqual([

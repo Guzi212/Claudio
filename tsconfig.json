@@ -1,0 +1,25 @@
+{
+  "compilerOptions": {
+    "target": "ES2023",
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "lib": ["ES2023", "DOM"],
+    "allowJs": true,
+    "checkJs": false,
+    "noEmit": true,
+    "strict": true,
+    "noImplicitAny": false,
+    "skipLibCheck": true,
+    "types": ["node"]
+  },
+  "include": [
+    "types/**/*.d.ts",
+    "server/listen.js",
+    "server/utf8-guard.js",
+    "server/services/providers/base.js",
+    "server/services/settings.js",
+    "pwa/theme-store.js",
+    "scripts/lint-repo.mjs",
+    "scripts/stamp-sw-cache.mjs"
+  ]
+}
