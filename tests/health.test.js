@@ -34,6 +34,11 @@ beforeEach(() => {
   delete process.env.QQ_API_BASE;
   delete process.env.OPENWEATHER_API_KEY;
   delete process.env.FISH_API_KEY;
+  delete process.env.CLAUDIO_HOST_WEBHOOK_SECRET;
+  delete process.env.MIRASIM_WEBHOOK_SECRET;
+  delete process.env.CLAUDIO_HOST_WEBHOOK_ENV_PATH;
+  delete process.env.MIRASIM_WEBHOOK_ENV_PATH;
+  delete process.env.CLAUDIO_HOST_WEBHOOK_TARGET;
   vi.resetModules();
 });
 
@@ -296,5 +301,36 @@ describe('mountHealthRoute', () => {
       account: null,
       credentialAgeMs: null,
     });
+  });
+
+  it('hostWebhook 准确反映配置状态且绝不泄露密钥值或本机路径', async () => {
+    const { mountHealthRoute } = await import('../server/api/health.js');
+    const app = mockApp();
+    mountHealthRoute(app);
+
+    const rUnconfigured = mockRes();
+    await app.routes['GET /api/health/integrations']({}, rUnconfigured);
+    expect(rUnconfigured.body.hostWebhook).toEqual({
+      ok: false,
+      configured: false,
+      target: 'claudio',
+      detail: 'not configured',
+    });
+
+    vi.stubEnv('CLAUDIO_HOST_WEBHOOK_SECRET', 'super-secret-webhook-value-999');
+    vi.stubEnv('CLAUDIO_HOST_WEBHOOK_TARGET', 'claudio');
+    try {
+      const rConfigured = mockRes();
+      await app.routes['GET /api/health/integrations']({}, rConfigured);
+      expect(rConfigured.body.hostWebhook).toEqual({
+        ok: true,
+        configured: true,
+        target: 'claudio',
+        detail: 'configured (claudio)',
+      });
+      expect(JSON.stringify(rConfigured.body)).not.toContain('super-secret-webhook-value-999');
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 });
