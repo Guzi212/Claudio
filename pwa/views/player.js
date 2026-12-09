@@ -1763,7 +1763,7 @@ function setHostLineText(text) {
   if (line) line.textContent = clean;
 }
 
-function setHostAskPending(pending, statusText = '') {
+function setHostAskPending(pending, statusText = '', { buttonText } = {}) {
   hostAskPending = Boolean(pending);
   if (hostAskTimer) {
     clearTimeout(hostAskTimer);
@@ -1772,7 +1772,7 @@ function setHostAskPending(pending, statusText = '') {
   const btn = document.getElementById('host-ask-btn');
   if (btn) {
     btn.disabled = hostAskPending;
-    btn.textContent = hostAskPending ? '选歌中…' : '发送';
+    btn.textContent = hostAskPending ? (buttonText || '选歌中…') : '发送';
   }
   if (statusText) setHostLineText(statusText);
   if (hostAskPending) {
@@ -1798,7 +1798,7 @@ function bindHostAskForm() {
     markActivated();
     const message = input.value.trim();
     if (!message || hostAskPending) return;
-    setHostAskPending(true, '已发给主持人，正在为你处理…');
+    setHostAskPending(true, '', { buttonText: '发送中…' });
     const cur = currentTrack();
     try {
       const r = await fetch('/api/host/ask', {
@@ -1817,6 +1817,7 @@ function bindHostAskForm() {
         throw new Error(data.error || `HTTP ${r.status}`);
       }
       input.value = '';
+      setHostAskPending(true, '已发给主持人，正在为你处理…');
     } catch (err) {
       setHostAskPending(false);
       showAlert(`发送给主持人失败：${err.message}`);

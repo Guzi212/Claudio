@@ -6,6 +6,7 @@ import { DEFAULT_KUGOU_API_BASE } from '../kugou-api-base.js';
 import { checkProvidersHealth } from '../services/music.js';
 import { parseCookie } from '../services/kugou-cookie.js';
 import { REFRESHED_AT_PREF as KUGOU_REFRESHED_AT_PREF } from '../services/kugou-login.js';
+import { resolveWebhookSecret } from './host-ask.js';
 
 const KUGOU_BASE = process.env.KUGOU_API_BASE || DEFAULT_KUGOU_API_BASE;
 
@@ -113,6 +114,14 @@ function checkWeather() {
     : { ok: true, detail: 'Open-Meteo (keyless)' };
 }
 
+function checkHostWebhook(env = process.env) {
+  const configured = Boolean(resolveWebhookSecret(env));
+  const target = String(env.CLAUDIO_HOST_WEBHOOK_TARGET || 'claudio').trim() || 'claudio';
+  return configured
+    ? { ok: true, configured: true, target, detail: `configured (${target})` }
+    : { ok: false, configured: false, target, detail: 'not configured' };
+}
+
 // 公开契约兼容桩：日历、内置 AI 与常驻 DJ 已移除，lark / calendar / ai / dj 四个键保留一个版本。
 const REMOVED_INTEGRATION = Object.freeze({ ok: false, detail: 'removed' });
 
@@ -126,6 +135,7 @@ export function mountHealthRoute(app) {
       kugou,
       netease: providersHealth.netease,
       qq: providersHealth.qq,
+      hostWebhook: checkHostWebhook(),
       weather: checkWeather(),
       tts: checkSettingKey('fish_api_key'),
       ai: { ...REMOVED_INTEGRATION },
