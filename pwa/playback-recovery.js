@@ -1,12 +1,64 @@
-// 播放异常恢复与队尾续播容错决策（纯函数，便于单测）。
+// 播放异常恢复、切歌预取与队尾续播容错决策（纯函数，便于单测）。
 
 export const MAX_CONSECUTIVE_AUTO_FAILURES = 3;
+export const PREFETCH_URL_TTL_MS = 30 * 60 * 1000;
 
 function defaultTrackKey(track) {
   if (!track || typeof track !== 'object') return '';
   if (track.kugouId) return `id:${track.kugouId}`;
   if (track.audioUrl) return `url:${track.audioUrl}`;
   return `t:${track.title || ''}\0${track.artist || ''}`;
+}
+
+function resolvableId(track) {
+  if (!track || typeof track !== 'object' || track.isTts) return '';
+  return String(track.kugouId || track.id || '').trim();
+}
+
+// 同步读取轨道已缓存且未过期的可播直链，供 ended/手势快路径直接换 src + play()，
+// 避免在移动端锁屏/后台切歌时因 await fetch() 触发系统挂起或拦截自动播放。
+export function peekCachedTrackSrc(track, {
+  compact = false,
+  now = Date.now(),
+  ttlMs = PREFETCH_URL_TTL_MS,
+} = {}) {
+  if (!track || typeof track !== 'object') return null;
+  if (compact) {
+    const url = typeof track._remoteAudioUrl === 'string' ? track._remoteAudioUrl.trim() : '';
+    if (!url) return null;
+    const fetchedAt = Number(track._remoteAudioFetchedAt);
+    if (Number.isFinite(fetchedAt) && now - fetchedAt > ttlMs) return null;
+    return { url, quality: track._remoteAudioQuality || null };
+  }
+  const url = typeof track.audioUrl === 'string' ? track.audioUrl.trim() : '';
+  if (!url) return null;
+  const fetchedAt = Number(track._audioFetchedAt);
+  if (Number.isFinite(fetchedAt) && now - fetchedAt > ttlMs) return null;
+  return { url, quality: track.audioQuality || null };
+}
+
+// 是否应在当前曲目播放期间提前解析下一首直链：
+// 仅对非 follower、存在下一首可解析非 TTS 曲目、且当前尚未缓存有效直链时触发。
+export function shouldPrefetchNextTrack({
+  index = 0,
+  queueLength = 0,
+  isFollower = false,
+  nextTrack = null,
+  compact = false,
+  now = Date.now(),
+  ttlMs = PREFETCH_URL_TTL_MS,
+} = {}) {
+  if (isFollower) return false;
+  if (!Number.isInteger(index) || index < 0 || index + 1 >= queueLength) return false;
+  if (!nextTrack || nextTrack.isTts) return false;
+  if (!resolvableId(nextTrack)) return false;
+  return peekCachedTrackSrc(nextTrack, { compact, now, ttlMs }) === null;
+}
+
+// 队内自然播完时浏览器会先于 ended 派发 pause(ended=true)。
+// 若队列后面还有下一首，不应在 pause 回调里把播放器标成暂停或上报服务端暂停。
+export function shouldSkipEndedPauseSync({ audioEnded = false, index = 0, queueLength = 0 } = {}) {
+  return Boolean(audioEnded && queueLength > 0 && index >= 0 && index < queueLength - 1);
 }
 
 // 单曲加载/取链失败时的恢复策略：

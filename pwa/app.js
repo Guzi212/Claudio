@@ -154,6 +154,7 @@ async function startApp() {
   mediaSession = installMediaSession(
     standaloneMobile
       ? {
+          syncRuntime: false,
           postControl: command => {
             applyClientControl({ command });
             return Promise.resolve({ ok: true });
@@ -249,7 +250,9 @@ function connectWs() {
             }));
           } catch { /* ignore */ }
         }
-        mediaSession.noteRuntime(evt.runtime, { origin: evt.origin });
+        if (!detectStandaloneMobile()) {
+          mediaSession.noteRuntime(evt.runtime, { origin: evt.origin });
+        }
         applyRuntime(evt.runtime, { origin: evt.origin });
         return;
       }
