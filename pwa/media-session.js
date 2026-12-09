@@ -172,12 +172,45 @@ export function bindMediaSession(env = {}) {
   };
   env.window?.addEventListener?.('claudio:trackchange', onTrack);
 
-  const onMedia = (event) => {
-    if (String(event?.target?.tagName || '').toUpperCase() !== 'AUDIO') return;
-    setPlaybackState(session, event.type === 'play' ? 'playing' : 'paused');
+  const syncPositionState = (target) => {
+    if (!session || typeof session.setPositionState !== 'function') return;
+    if (String(target?.tagName || '').toUpperCase() !== 'AUDIO') return;
+    const duration = Number(target.duration);
+    if (!Number.isFinite(duration) || duration <= 0) return;
+    const rawPos = Number(target.currentTime);
+    const position = Number.isFinite(rawPos) && rawPos >= 0 ? Math.min(rawPos, duration) : 0;
+    const rawRate = Number(target.playbackRate);
+    const playbackRate = Number.isFinite(rawRate) && rawRate > 0 ? rawRate : 1;
+    try {
+      session.setPositionState({ duration, playbackRate, position });
+    } catch { /* 某些浏览器/平台暂不支持或状态未就绪 */ }
   };
+
+  const onMedia = (event) => {
+    const target = event?.target;
+    if (String(target?.tagName || '').toUpperCase() !== 'AUDIO') return;
+    if (event.type === 'play') {
+      setPlaybackState(session, 'playing');
+      syncPositionState(target);
+      return;
+    }
+    // 曲目自然播完时浏览器会按规范把 pause(ended=true) 与 ended 排进两个相邻事件任务；
+    // 推迟到下一宏任务（ended 执行之后）再核对，若 ended 已同步切下一首起播，
+    // 则全程不向系统锁屏闪报 paused，避免移动端挂起后台音频会话。
+    if (target?.ended) {
+      setTimeout(() => {
+        if (target.paused && target.ended) setPlaybackState(session, 'paused');
+      }, 0);
+      return;
+    }
+    setPlaybackState(session, 'paused');
+  };
+  const onPosition = (event) => syncPositionState(event?.target);
   doc?.addEventListener?.('play', onMedia, true);
   doc?.addEventListener?.('pause', onMedia, true);
+  doc?.addEventListener?.('loadedmetadata', onPosition, true);
+  doc?.addEventListener?.('durationchange', onPosition, true);
+  doc?.addEventListener?.('seeked', onPosition, true);
 
   return {
     noteRuntime(runtime, meta = {}) {
@@ -199,9 +232,9 @@ export function installMediaSession(overrides = {}) {
   const loc = overrides.location || globalThis.location;
   const origin = loc?.origin || '';
   const fallback = overrides.artworkFallback || (origin ? new URL('/icon.svg', origin).href : '/icon.svg');
-  const send = (command) => Promise.resolve(
-    postControl(command, { fetchImpl, base: '' }),
-  ).catch(() => {});
+  const send = typeof overrides.postControl === 'function'
+    ? (command) => Promise.resolve(overrides.postControl(command)).catch(() => {})
+    : (command) => Promise.resolve(postControl(command, { fetchImpl, base: '' })).catch(() => {});
   const api = bindMediaSession({
     document: doc,
     window: win,
@@ -211,7 +244,7 @@ export function installMediaSession(overrides = {}) {
     MediaMetadata: overrides.MediaMetadata,
     postControl: send,
   });
-  if (typeof fetchImpl === 'function' && loc?.protocol !== 'file:') {
+  if (overrides.syncRuntime !== false && typeof fetchImpl === 'function' && loc?.protocol !== 'file:') {
     Promise.resolve(fetchImpl('/api/now', { credentials: 'same-origin' }))
       .then(res => (res && res.ok && typeof res.json === 'function' ? res.json() : null))
       .then(data => { if (data) api.noteRuntime(data); })

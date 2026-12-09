@@ -5,10 +5,13 @@ import { showAlert, clearAlert, toast } from './ui.js';
 import { planExternalPlayback } from '../external-playback.js';
 import { claimPlayLoad, isOwnEcho, planRuntimeSync } from '../runtime-sync.js';
 import {
+  peekCachedTrackSrc,
   planTrackFailure,
   resolveBootProgress,
   shouldFallbackSyncAfterEndReport,
   shouldFlushPendingEnd,
+  shouldPrefetchNextTrack,
+  shouldSkipEndedPauseSync,
 } from '../playback-recovery.js';
 import {
   externalUnlockPlan,
@@ -272,8 +275,10 @@ let renderedFollowerKey = '';
 let audioBoundToken = '';
 let desiredAutoplay = false;
 let desiredStartAt = 0;
+let pendingAutoResume = false;
 let consecutiveAutoFailures = 0;
 const refreshedTrackTokens = new Set();
+const prefetchInFlight = new Map();
 let pendingEndReport = null;
 let activeEndReportKey = '';
 let endFallbackTimer = null;
@@ -324,20 +329,32 @@ function showUnlockOverlay() {
   bootOverlay.classList.remove('hidden');
 }
 
-async function attemptPlay() {
+async function attemptPlay({ expectedSeq = null } = {}) {
   if (!audio || state.isFollower) return false;
   audio.muted = false;
   ensurePlaybackVolume();
   try {
+    // 注意：必须在进入任何 await 之前同步调用 audio.play()，
+    // 这样在 ended/手势快路径里调用 attemptPlay() 时可保住移动端锁屏/后台音频会话。
     await audio.play();
+    pendingAutoResume = false;
     const outcome = planPlayError(null);
     if (outcome.userActivated) markActivated();
     if (!outcome.showOverlay) dismissBootOverlay();
     return true;
   } catch (err) {
+    // 被新切歌打断的旧 play() 静默忽略，不弹报错横幅。
+    if (err?.name === 'AbortError' || (expectedSeq != null && activePlayLoadSeq !== expectedSeq)) {
+      return false;
+    }
     const outcome = planPlayError(err);
-    if (outcome.showOverlay) showUnlockOverlay();
-    else {
+    updatePlayButtons(false);
+    if (outcome.showOverlay) {
+      if (desiredAutoplay && document.visibilityState === 'hidden') {
+        pendingAutoResume = true;
+      }
+      showUnlockOverlay();
+    } else {
       console.warn('audio.play failed:', err?.message);
       showAlert(`播放失败：${err?.message || '未知错误'}`);
     }
@@ -695,6 +712,7 @@ function seamlessSrcChange(src, resumeAt, { autoplay = true } = {}) {
     const timer = setTimeout(done, 8000); // 兜底：加载卡住也别永远压住 pause 同步
     audio.addEventListener('loadedmetadata', onMeta, { once: true });
     audio.addEventListener('canplay', onMeta, { once: true });
+    audioBoundToken = currentAudioToken();
     audio.src = src;
     audio.load();
   });
@@ -735,8 +753,10 @@ export async function switchPlaybackQuality(q, { track = null } = {}) {
 
   t.audioUrl = resolved.url;
   t.audioQuality = resolved.audioQuality || q;
+  t._audioFetchedAt = Date.now();
   delete t._remoteAudioUrl;
   delete t._remoteAudioQuality;
+  delete t._remoteAudioFetchedAt;
   paintAudioQuality(t);
   const actualLabel = QUALITY_LABEL[t.audioQuality] || t.audioQuality;
 
@@ -744,6 +764,7 @@ export async function switchPlaybackQuality(q, { track = null } = {}) {
     await seamlessSrcChange(resolved.url, resumeAt, { autoplay: wasPlaying });
     if (token !== qualitySwitchToken) return { ok: false, cancelled: true };
   }
+  prefetchNextTrack();
   if (t.audioQuality !== q) {
     toast(`已回落到 ${actualLabel}（该曲无「${opt.label}」）`);
   }
@@ -980,51 +1001,103 @@ async function resolveTrackUrl(hash, quality = '', { provider = '', sync = true 
   }
 }
 
+function prefetchFlightKey(track, compact) {
+  const id = trackResolvableId(track) || trackKey(track);
+  return id ? `${compact ? 'remote' : 'default'}:${id}` : '';
+}
+
 async function resolveAudioSrc(track, { forceRefresh = false } = {}) {
   if (!track) return null;
   if (forceRefresh) {
     track.audioUrl = null;
+    delete track._audioFetchedAt;
     delete track._remoteAudioUrl;
     delete track._remoteAudioQuality;
+    delete track._remoteAudioFetchedAt;
   }
   // 远程手机端（如经 Tailscale DERP）默认用 128k MP3（~4MB/首、audio/mpeg），
   // 避免 30MB 无损 FLAC 在高延迟链路上缓冲几秒即卡住；sync=0 不覆盖电脑端无损队列。
-  if (needsRemoteCompactAudio(track)) {
-    if (track._remoteAudioUrl) {
-      if (track._remoteAudioQuality) {
-        paintAudioQuality({ ...track, audioQuality: track._remoteAudioQuality });
+  const compact = needsRemoteCompactAudio(track);
+  if (!forceRefresh) {
+    const cached = peekCachedTrackSrc(track, { compact });
+    if (cached?.url) {
+      if (compact && cached.quality && trackStillCurrent(track)) {
+        paintAudioQuality({ ...track, audioQuality: cached.quality });
       }
-      return track._remoteAudioUrl;
+      return cached.url;
     }
-    const id = trackResolvableId(track);
-    const resolved = await resolveTrackUrl(id, REMOTE_COMPACT_QUALITY, {
-      provider: String(track.provider || '').trim(),
-      sync: false,
-    });
-    const compactUrl = typeof resolved === 'string' ? resolved : resolved?.url;
-    if (compactUrl) {
-      track._remoteAudioUrl = compactUrl;
-      track._remoteAudioQuality = resolved?.audioQuality || REMOTE_COMPACT_QUALITY;
+  }
+  const flightKey = prefetchFlightKey(track, compact);
+  if (!forceRefresh && flightKey && prefetchInFlight.has(flightKey)) {
+    const sharedUrl = await prefetchInFlight.get(flightKey);
+    if (sharedUrl && compact && track._remoteAudioQuality && trackStillCurrent(track)) {
       paintAudioQuality({ ...track, audioQuality: track._remoteAudioQuality });
-      return compactUrl;
     }
+    return sharedUrl;
   }
-  if (track.audioUrl) return track.audioUrl;
-  const resolved = await resolveTrackUrl(trackResolvableId(track), '', {
-    provider: String(track.provider || '').trim(),
-  });
-  // 兼容旧后端只回 {url} 或直接 string 的情况
-  const url = typeof resolved === 'string' ? resolved : resolved?.url;
-  const q = typeof resolved === 'object' ? (resolved?.audioQuality || null) : null;
-  if (url) {
-    track.audioUrl = url;
-    if (q) {
-      track.audioQuality = q;
-      // 懒解析档位到手晚于首屏渲染，补一次
-      paintAudioQuality(track);
+  const task = (async () => {
+    if (compact) {
+      const id = trackResolvableId(track);
+      const resolved = await resolveTrackUrl(id, REMOTE_COMPACT_QUALITY, {
+        provider: String(track.provider || '').trim(),
+        sync: false,
+      });
+      const compactUrl = typeof resolved === 'string' ? resolved : resolved?.url;
+      if (compactUrl) {
+        track._remoteAudioUrl = compactUrl;
+        track._remoteAudioQuality = resolved?.audioQuality || REMOTE_COMPACT_QUALITY;
+        track._remoteAudioFetchedAt = Date.now();
+        if (trackStillCurrent(track)) {
+          paintAudioQuality({ ...track, audioQuality: track._remoteAudioQuality });
+        }
+        return compactUrl;
+      }
     }
+    if (!forceRefresh) {
+      const fallbackCached = peekCachedTrackSrc(track, { compact: false });
+      if (fallbackCached?.url) return fallbackCached.url;
+    }
+    const resolved = await resolveTrackUrl(trackResolvableId(track), '', {
+      provider: String(track.provider || '').trim(),
+      sync: !state.standalone,
+    });
+    // 兼容旧后端只回 {url} 或直接 string 的情况
+    const url = typeof resolved === 'string' ? resolved : resolved?.url;
+    const q = typeof resolved === 'object' ? (resolved?.audioQuality || null) : null;
+    if (url) {
+      track.audioUrl = url;
+      track._audioFetchedAt = Date.now();
+      if (q) {
+        track.audioQuality = q;
+        // 懒解析档位到手晚于首屏渲染，补一次（仅限当前曲，不覆盖正在播的角标）
+        if (trackStillCurrent(track)) paintAudioQuality(track);
+      }
+    }
+    return url;
+  })();
+  if (flightKey) {
+    prefetchInFlight.set(flightKey, task);
+    task.finally(() => {
+      if (prefetchInFlight.get(flightKey) === task) prefetchInFlight.delete(flightKey);
+    });
   }
-  return url;
+  return await task;
+}
+
+function prefetchNextTrack() {
+  if (!audio || state.isFollower) return;
+  const nextTrack = state.queue[state.index + 1] || null;
+  const compact = needsRemoteCompactAudio(nextTrack);
+  if (!shouldPrefetchNextTrack({
+    index: state.index,
+    queueLength: state.queue.length,
+    isFollower: state.isFollower,
+    nextTrack,
+    compact,
+  })) {
+    return;
+  }
+  resolveAudioSrc(nextTrack).catch(() => {});
 }
 
 function trackKey(track) {
@@ -1143,11 +1216,35 @@ function syncFollowerRuntime(runtime) {
   syncFollowerStage();
 }
 
+function bindAndStartTrack(t, src, { autoplay = true, startAt = 0, restart = false, expectedSeq = null } = {}) {
+  audio.muted = false;
+  audioBoundToken = currentAudioToken();
+  audio.src = src;
+  const seekTo = restart ? 0 : (Number.isFinite(startAt) ? startAt : 0);
+  if (seekTo > 0) {
+    seekAudioSafely(seekTo, t);
+  } else if (restart || audio.ended) {
+    try { audio.currentTime = 0; } catch { /* 还不能 seek 时，play() 会从 0 开始 */ }
+  }
+  // 通知 components/lyrics.js 与 media-session.js 当前是哪首
+  window.dispatchEvent(new CustomEvent('claudio:trackchange', { detail: t }));
+  ensurePlaybackVolume();
+  npBox.classList.remove('hidden');
+  renderQueuePanel();
+  prefetchNextTrack();
+  // 直接试 play()，被浏览器拒绝才盖遮罩；同步快路径下 audio.play() 在当前调用栈立即发起。
+  if (autoplay) return attemptPlay({ expectedSeq });
+  syncToServer(state.index, { paused: true, ended: false });
+  updatePlayButtons(false);
+  return Promise.resolve(false);
+}
+
 async function playIndex(i, { autoplay = true, startAt = 0, resume = false, restart = false, forceRefresh = false, outcomeHint = 'switch' } = {}) {
   if (i < 0 || i >= state.queue.length) {
     audioBoundToken = '';
     desiredAutoplay = false;
     desiredStartAt = 0;
+    pendingAutoResume = false;
     npBox.classList.add('hidden');
     paintTrackProvider(null);
     paintAudioQuality(null);
@@ -1164,12 +1261,14 @@ async function playIndex(i, { autoplay = true, startAt = 0, resume = false, rest
   }
   desiredAutoplay = Boolean(autoplay);
   desiredStartAt = Number.isFinite(startAt) && startAt > 0 ? startAt : 0;
-  if (resume && !forceRefresh && audio?.getAttribute('src')) {
+  if (!autoplay) pendingAutoResume = false;
+  if (resume && !forceRefresh && audio?.getAttribute('src') && audio.getAttribute('src') !== SILENT_UNLOCK_WAV) {
     audio.muted = false;
     ensurePlaybackVolume();
     if (Number.isFinite(startAt) && startAt > 0) {
       seekAudioSafely(startAt, state.queue[i]);
     }
+    prefetchNextTrack();
     if (autoplay) await attemptPlay();
     return;
   }
@@ -1197,6 +1296,18 @@ async function playIndex(i, { autoplay = true, startAt = 0, resume = false, rest
       setConsoleDialog(`接下来播放 ${t.title} — ${t.artist}。`);
     }
 
+    // 同步快路径：下一首直链已预取命中时，不经过任何 await，直接在 ended / 手势同一调用栈内
+    // 复用当前 <audio> 换 src 并调用 audio.play()，保住移动端锁屏与后台自动连播。
+    const compact = needsRemoteCompactAudio(t);
+    const cached = forceRefresh ? null : peekCachedTrackSrc(t, { compact });
+    if (cached?.url) {
+      if (compact && cached.quality) {
+        paintAudioQuality({ ...t, audioQuality: cached.quality });
+      }
+      await bindAndStartTrack(t, cached.url, { autoplay, startAt, restart, expectedSeq: mySeq });
+      return;
+    }
+
     const src = await resolveAudioSrc(t, { forceRefresh });
     // await 期间用户可能又点了别的曲目，确认当前目标没变再写 src
     if (activePlayLoadSeq !== mySeq || playLoadIndex !== loadToken || state.index + state.offset !== loadToken || !trackStillCurrent(t)) return;
@@ -1219,26 +1330,7 @@ async function playIndex(i, { autoplay = true, startAt = 0, resume = false, rest
       return;
     }
 
-    audio.muted = false;
-    audioBoundToken = currentAudioToken();
-    audio.src = src;
-    const seekTo = restart ? 0 : (Number.isFinite(startAt) ? startAt : 0);
-    if (seekTo > 0) {
-      seekAudioSafely(seekTo, t);
-    } else if (restart || audio.ended) {
-      try { audio.currentTime = 0; } catch { /* 还不能 seek 时，play() 会从 0 开始 */ }
-    }
-    // 通知 components/lyrics.js 当前是哪首（它通过 #lyrics-panel 自动 attach）
-    window.dispatchEvent(new CustomEvent('claudio:trackchange', { detail: t }));
-    ensurePlaybackVolume();
-    // 直接试 play()，被浏览器拒绝才盖遮罩。
-    if (autoplay) await attemptPlay();
-    else {
-      syncToServer(state.index, { paused: true, ended: false });
-      updatePlayButtons(false);
-    }
-    npBox.classList.remove('hidden');
-    renderQueuePanel();
+    await bindAndStartTrack(t, src, { autoplay, startAt, restart, expectedSeq: mySeq });
   } finally {
     if (activePlayLoadSeq === mySeq) {
       if (playLoadIndex === loadToken) playLoadIndex = null;
@@ -1289,15 +1381,26 @@ function goNext({ userInitiated = false } = {}) {
 
 function togglePlayback() {
   resetAutoFailureGuard();
-  if (!audio.src && state.queue.length) {
-    playIndex(state.index || 0, { autoplay: false });
+  pendingAutoResume = false;
+  const curSrc = audio.getAttribute('src') || '';
+  if ((!curSrc || curSrc === SILENT_UNLOCK_WAV) && state.queue.length) {
+    playIndex(state.index || 0, { autoplay: true });
+    return;
   }
-  if (!audio.src) {
+  if (!curSrc || curSrc === SILENT_UNLOCK_WAV) {
     showAlert('还没有可播放队列');
     return;
   }
-  if (audio.paused) audio.play().catch(err => showAlert(`播放失败：${err.message}`));
-  else audio.pause();
+  if (audio.paused) {
+    desiredAutoplay = true;
+    if (audio.ended) {
+      try { audio.currentTime = 0; } catch { /* ignore */ }
+    }
+    attemptPlay();
+  } else {
+    desiredAutoplay = false;
+    audio.pause();
+  }
 }
 
 async function toggleFavorite() {
@@ -1730,6 +1833,8 @@ export function applyRuntime(runtime, { origin } = {}) {
   if (state.standalone) {
     // 手机独立播放模式：只在本端空队列时顺手借用一次初始歌单，之后完全不受电脑端广播打断。
     if (!state.queue.length && Array.isArray(runtime.queue) && runtime.queue.length) {
+      if ('activeAgent' in runtime) activeAgent = runtime.activeAgent || null;
+      rememberQueueMeta(runtime);
       state.queue = runtime.queue;
       state.offset = runtime.queueOffset || 0;
       const idx = Number.isFinite(runtime.index) ? runtime.index : 0;
@@ -1770,6 +1875,7 @@ export function applyRuntime(runtime, { origin } = {}) {
     state.index = plan.index;
     state.offset = plan.queueOffset;
     renderQueuePanel();
+    if (typeof prefetchNextTrack === 'function') prefetchNextTrack();
     if (!state.queue.length) {
       setConsoleDialog('等待点歌');
       dismissBootOverlay();
@@ -1842,7 +1948,10 @@ export function applyExternalQueue({ mode, tracks, say, reason, queuedAt: at, ag
     return;
   }
   renderQueuePanel();
-  if (!plan.autoplay) return;
+  if (!plan.autoplay) {
+    prefetchNextTrack();
+    return;
+  }
   if (plan.resume) {
     playIndex(plan.playIndex ?? state.index, { autoplay: true, resume: true, startAt: audio?.currentTime || serverProgress });
     return;
@@ -1858,14 +1967,21 @@ export function applyClientControl(evt = {}) {
   const cmd = String(evt.command || '').trim().toLowerCase();
   if (!cmd) return;
   if (cmd === 'play') {
-    if (!audio?.getAttribute('src') && state.queue.length) {
+    const curSrc = audio?.getAttribute('src') || '';
+    if ((!curSrc || curSrc === SILENT_UNLOCK_WAV) && state.queue.length) {
       playIndex(state.index || 0, { autoplay: true });
-    } else {
+    } else if (audio) {
+      desiredAutoplay = true;
+      if (audio.ended) {
+        try { audio.currentTime = 0; } catch { /* ignore */ }
+      }
       attemptPlay();
     }
     return;
   }
   if (cmd === 'pause') {
+    desiredAutoplay = false;
+    pendingAutoResume = false;
     if (audio && !audio.paused) audio.pause();
     return;
   }
@@ -1920,12 +2036,14 @@ async function resumeAsLeader() {
   const currentSrc = audio.getAttribute?.('src') || '';
   const targetSrc = needsRemoteCompactAudio(t) ? t?._remoteAudioUrl : t?.audioUrl;
   if (currentSrc && targetSrc && currentSrc === targetSrc) {
+    audioBoundToken = currentAudioToken();
     setStudioTrack(t);
     if (npBox) npBox.classList.remove('hidden');
     window.dispatchEvent(new CustomEvent('claudio:trackchange', { detail: t }));
     if (resumeAt > 0) seekAudioSafely(resumeAt, t);
     updateSeekBar(resumeAt, Number(audio.duration) || fallbackDurationSec(t));
     renderQueuePanel();
+    prefetchNextTrack();
     if (autoplay) {
       const ok = await attemptPlay();
       if (!ok) updatePlayButtons(false);
@@ -2024,6 +2142,7 @@ export function initPlayer() {
     settleActiveSession('completed');
     if (state.index < state.queue.length - 1) {
       playIndex(state.index + 1);
+      return;
     } else if (state.queue.length) {
       // 队尾先让服务端接续播池；WS 漏广播或瞬断时自动重试并回拉。
       await reportQueueEnd();
@@ -2047,11 +2166,13 @@ export function initPlayer() {
     });
   });
 
-  // 真正开始出声后重置连续自动失败计数与已刷新标记
+  // 真正开始出声后重置连续自动失败计数与已刷新标记，并预取下一首直链
   audio.addEventListener('playing', () => {
     if (primingGesture || state.isFollower) return;
     desiredAutoplay = true;
+    pendingAutoResume = false;
     resetAutoFailureGuard({ clearRefreshed: true });
+    prefetchNextTrack();
   });
 
   // 只对真实歌曲才清除 alert，避免 TTS 播放时把"酷狗搜索失败"之类的错误提示抹掉
@@ -2062,6 +2183,7 @@ export function initPlayer() {
       return;
     }
     desiredAutoplay = true;
+    pendingAutoResume = false;
     state.serverPaused = false;
     syncToServer(state.index, { paused: false });
     reportProgress(true);
@@ -2075,10 +2197,16 @@ export function initPlayer() {
   audio.addEventListener('pause', () => {
     if (primingGesture || state.isFollower) return;
     if (audio.getAttribute('src') === SILENT_UNLOCK_WAV) return;
+    // 队内自然播完时浏览器会先于 ended 触发一次 pause(ended=true)；
+    // 紧接着 ended 会同步切到下一首，不提前把播放态和 desiredAutoplay 翻成暂停。
+    if (shouldSkipEndedPauseSync({ audioEnded: audio.ended, index: state.index, queueLength: state.queue.length })) {
+      return;
+    }
     updatePlayButtons(false);
     // 换 src 会先冒出一次 pause。这次正在 playIndex 里，真正的暂停由 play 事件或显式 sync 报。
     if (suppressPauseSync) return;
     desiredAutoplay = false;
+    pendingAutoResume = false;
     state.serverPaused = true;
     if (audio.ended && state.queue.length && state.index >= state.queue.length - 1) {
       if (isAudioBoundToCurrentTrack()) reportQueueEnd();
@@ -2087,6 +2215,15 @@ export function initPlayer() {
     }
     syncToServer(state.index, { paused: true, ended: Boolean(audio.ended) });
     reportProgress(true);
+  });
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState !== 'visible') return;
+    if (!pendingAutoResume || state.isFollower || !desiredAutoplay || !audio?.paused) return;
+    const curSrc = audio.getAttribute('src') || '';
+    if (!curSrc || curSrc === SILENT_UNLOCK_WAV) return;
+    pendingAutoResume = false;
+    attemptPlay();
   });
 
   consolePlayBtn = $('[data-console-control="play-pause"]');
@@ -2102,6 +2239,9 @@ export function initPlayer() {
     if (state.isFollower) return;
     updateSeekBar(audio.currentTime, audio.duration);
     reportProgress();
+    if (Number.isFinite(audio.duration) && audio.duration > 0 && (audio.duration - audio.currentTime) <= 30) {
+      prefetchNextTrack();
+    }
   });
   audio.addEventListener('durationchange', () => {
     if (state.isFollower) return;

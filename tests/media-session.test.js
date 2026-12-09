@@ -272,4 +272,60 @@ describe('安装位置不在视图里', () => {
     expect(fetchImpl).toHaveBeenCalledWith('/api/now', { credentials: 'same-origin' });
     expect(api.noteRuntime).toBeTypeOf('function');
   });
+
+  it('手机独立模式：installMediaSession 尊重自定义 postControl 与 syncRuntime=false，且队内自然结束不闪报 paused', async () => {
+    const session = fakeSession();
+    const positions = [];
+    session.setPositionState = (state) => positions.push(state);
+    const doc = fakeDoc();
+    const win = fakeDoc();
+    const fetchImpl = vi.fn();
+    const localControl = vi.fn();
+
+    installMediaSession({
+      document: doc,
+      window: win,
+      navigator: { mediaSession: session },
+      location: { origin: 'https://radio.example', protocol: 'https:' },
+      fetch: fetchImpl,
+      MediaMetadata: FakeMetadata,
+      syncRuntime: false,
+      postControl: localControl,
+    });
+
+    // standalone 不应拉 /api/now 覆盖本机锁屏状态
+    expect(fetchImpl).not.toHaveBeenCalled();
+
+    // 锁屏/耳机按键走本地控制，不打服务端 /api/control
+    session.handlers.play();
+    session.handlers.nexttrack();
+    expect(localControl.mock.calls.map(c => c[0])).toEqual(['play', 'next']);
+    expect(fetchImpl).not.toHaveBeenCalled();
+
+    // 曲目自然播完时先来 pause(ended=true)，随后同步切下一首起播：playbackState 不应掉成 paused
+    const audioEl = { tagName: 'AUDIO', paused: false, ended: false, duration: 210, currentTime: 0, playbackRate: 1 };
+    doc.fire('play', { type: 'play', target: audioEl });
+    expect(session.playbackState).toBe('playing');
+    expect(positions.at(-1)).toEqual({ duration: 210, playbackRate: 1, position: 0 });
+
+    audioEl.paused = true;
+    audioEl.ended = true;
+    doc.fire('pause', { type: 'pause', target: audioEl });
+    // 模拟浏览器下一个事件任务 ended 同步切到下一首起播
+    audioEl.paused = false;
+    audioEl.ended = false;
+    await new Promise(resolve => setTimeout(resolve, 10));
+    expect(session.playbackState).toBe('playing');
+
+    // 若真的是最后一首播完停住，下一宏任务核对后仍应落回 paused
+    audioEl.paused = true;
+    audioEl.ended = true;
+    doc.fire('pause', { type: 'pause', target: audioEl });
+    await vi.waitFor(() => {
+      expect(session.playbackState).toBe('paused');
+    });
+
+    expect(app).toContain('syncRuntime: false');
+    expect(app).toContain('if (!detectStandaloneMobile())');
+  });
 });

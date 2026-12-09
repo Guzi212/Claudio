@@ -2,10 +2,14 @@ import fs from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import {
   MAX_CONSECUTIVE_AUTO_FAILURES,
+  PREFETCH_URL_TTL_MS,
+  peekCachedTrackSrc,
   planTrackFailure,
   resolveBootProgress,
   shouldFallbackSyncAfterEndReport,
   shouldFlushPendingEnd,
+  shouldPrefetchNextTrack,
+  shouldSkipEndedPauseSync,
 } from '../pwa/playback-recovery.js';
 
 describe('播放失败恢复与队尾续播容错决策', () => {
@@ -220,5 +224,94 @@ describe('player.js 续播恢复与多源懒解析接线检查', () => {
     expect(playerJs).toContain('await reportQueueEnd()');
     expect(playerJs).toContain('shouldFlushPendingEnd(pendingEndReport, data, trackKey)');
     expect(playerJs).toContain('if (audio.ended && state.queue.length && state.index >= state.queue.length - 1)');
+  });
+
+  it('移动端切歌同步快路径与下一首预取：命中缓存时不经 await 直接切 src + play()，队内 ended-pause 不误翻暂停', () => {
+    const playStart = playerJs.indexOf('async function playIndex(');
+    const fastPathPos = playerJs.indexOf('peekCachedTrackSrc(t, { compact })', playStart);
+    const awaitResolvePos = playerJs.indexOf('const src = await resolveAudioSrc', playStart);
+    expect(fastPathPos).toBeGreaterThan(playStart);
+    expect(fastPathPos).toBeLessThan(awaitResolvePos);
+    expect(playerJs).toContain('function prefetchNextTrack()');
+    expect(playerJs).toContain('prefetchInFlight');
+    expect(playerJs).toContain('shouldSkipEndedPauseSync({ audioEnded: audio.ended, index: state.index, queueLength: state.queue.length })');
+    expect(playerJs).toContain("document.addEventListener('visibilitychange'");
+  });
+});
+
+describe('移动端连播预取缓存与队内自然结束判定', () => {
+  it('peekCachedTrackSrc 按 compact/普通模式区分缓存并在超过 TTL 后失效', () => {
+    const now = 1_700_000_000_000;
+    const flacTrack = {
+      kugouId: 'H1',
+      audioUrl: '/api/proxy?u=flac',
+      audioQuality: 'flac',
+      _remoteAudioUrl: '/api/proxy?u=128mp3',
+      _remoteAudioQuality: '128',
+      _remoteAudioFetchedAt: now - 60_000,
+    };
+    expect(peekCachedTrackSrc(flacTrack, { compact: true, now })).toEqual({
+      url: '/api/proxy?u=128mp3',
+      quality: '128',
+    });
+    expect(peekCachedTrackSrc(flacTrack, { compact: false, now })).toEqual({
+      url: '/api/proxy?u=flac',
+      quality: 'flac',
+    });
+    expect(peekCachedTrackSrc(flacTrack, { compact: true, now: now + PREFETCH_URL_TTL_MS })).toBeNull();
+    expect(peekCachedTrackSrc({ kugouId: 'H2', audioUrl: '/api/proxy?u=flac' }, { compact: true, now })).toBeNull();
+  });
+
+  it('shouldPrefetchNextTrack 仅对非 follower 且缺少有效缓存的下一首可解析曲目返回 true', () => {
+    const now = 1_700_000_000_000;
+    const nextFlac = { title: '下一首', kugouId: 'H2', audioUrl: '/api/proxy?u=flac', audioQuality: 'flac' };
+    expect(shouldPrefetchNextTrack({
+      index: 0,
+      queueLength: 2,
+      isFollower: false,
+      nextTrack: nextFlac,
+      compact: true,
+      now,
+    })).toBe(true);
+    expect(shouldPrefetchNextTrack({
+      index: 0,
+      queueLength: 2,
+      isFollower: true,
+      nextTrack: nextFlac,
+      compact: true,
+      now,
+    })).toBe(false);
+    expect(shouldPrefetchNextTrack({
+      index: 1,
+      queueLength: 2,
+      isFollower: false,
+      nextTrack: nextFlac,
+      compact: true,
+      now,
+    })).toBe(false);
+    expect(shouldPrefetchNextTrack({
+      index: 0,
+      queueLength: 2,
+      isFollower: false,
+      nextTrack: { ...nextFlac, _remoteAudioUrl: '/api/proxy?u=128', _remoteAudioFetchedAt: now - 10_000 },
+      compact: true,
+      now,
+    })).toBe(false);
+    expect(shouldPrefetchNextTrack({
+      index: 0,
+      queueLength: 2,
+      isFollower: false,
+      nextTrack: { title: 'TTS', isTts: true, audioUrl: '/tts/a.mp3' },
+      compact: false,
+      now,
+    })).toBe(false);
+  });
+
+  it('shouldSkipEndedPauseSync 仅跳过队内自然结束的 pause，不跳过队尾或手动暂停', () => {
+    expect(shouldSkipEndedPauseSync({ audioEnded: true, index: 0, queueLength: 3 })).toBe(true);
+    expect(shouldSkipEndedPauseSync({ audioEnded: true, index: 1, queueLength: 3 })).toBe(true);
+    expect(shouldSkipEndedPauseSync({ audioEnded: true, index: 2, queueLength: 3 })).toBe(false);
+    expect(shouldSkipEndedPauseSync({ audioEnded: false, index: 0, queueLength: 3 })).toBe(false);
+    expect(shouldSkipEndedPauseSync({ audioEnded: true, index: 0, queueLength: 0 })).toBe(false);
   });
 });
