@@ -22,10 +22,11 @@ import {
   trackProviderLabel,
 } from '../player-mode.js';
 import { readLocalVolume, writeLocalVolume } from '../volume-memory.js';
-import { getClientId } from '../client-id.js';
+import { getClientId, readStandaloneDirectState, writeStandaloneDirectState } from '../client-id.js';
 import { wantsPlaybackHere, requestPlaybackHere } from '../leader-claim.js';
 import { detectStandaloneMobile } from '../mobile-mode.js';
 import { hostSprite, PIXEL_HOST_SPRITES, readPixelHostEnabled } from '../host-mood.js';
+import { SILENT_UNLOCK_WAV, isPlaceholderAudioSrc, createWaitKeepalive } from '../wait-keepalive.js';
 
 function escapeHtml(str) {
   return String(str)
@@ -120,12 +121,36 @@ function updatePlayHereButton() {
   playHereBtn.textContent = iAmClaimedLeader() ? '归还播放权' : '在此设备播放';
 }
 
-// 44 字节静音 WAV，仅用于「在此设备播放」手势帧内同步解锁移动端 <audio>，避免先拉 30MB FLAC。
-const SILENT_UNLOCK_WAV = 'data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEARKwAAIhYAQACABAAZGF0YQAAAAA=';
 const LOSSLESS_QUALITIES = new Set(['viper_clear', 'viper_atmos', 'high', 'flac']);
 const REMOTE_COMPACT_QUALITY = '128';
 let primingGesture = false;
 let manualQualitySelected = false;
+// 手机独立端提交点歌或收到定向推歌/播控/文字回复后置真并写入同标签页 sessionStorage，
+// 避免断线重连或后台标签页重载时早到的桌面 hello / /api/now 覆盖本机状态。
+let standaloneDirectStateReceived = readStandaloneDirectState();
+
+function isStandaloneDirectSession() {
+  return standaloneDirectStateReceived || hostAskPending || readStandaloneDirectState();
+}
+
+function markStandaloneDirectSession() {
+  standaloneDirectStateReceived = true;
+  writeStandaloneDirectState();
+}
+
+function hasRealAudioSrc(el = audio) {
+  if (!el || el.dataset?.keepalive === 'true') return false;
+  const src = el.getAttribute?.('src') || el.src || '';
+  return Boolean(src) && !isPlaceholderAudioSrc(src);
+}
+
+const waitKeepalive = createWaitKeepalive({
+  getAudio: () => audio,
+  canActivate: () => Boolean(state.standalone && !state.isFollower),
+  isRealAudioPlaying: el => Boolean(el && !el.paused && !el.ended && hasRealAudioSrc(el)),
+  ensureVolume: () => ensurePlaybackVolume(),
+  onActivated: () => markActivated(),
+});
 
 function isRemotePlaybackClient() {
   try {
@@ -307,6 +332,13 @@ function resetAutoFailureGuard({ clearRefreshed = false } = {}) {
   pendingEndReport = null;
   clearEndFallbackTimer();
   if (clearRefreshed) refreshedTrackTokens.clear();
+}
+
+// 替换整条队列时使旧队列在途取链失效，避免新旧队列同为 index 0 触发 claimPlayLoad(0, 0) 死锁。
+function invalidateInFlightPlayLoad() {
+  playLoadIndex = null;
+  activePlayLoadSeq = ++playLoadSeq;
+  suppressPauseSync = false;
 }
 
 function trackResolvableId(track) {
@@ -1217,6 +1249,8 @@ function syncFollowerRuntime(runtime) {
 }
 
 function bindAndStartTrack(t, src, { autoplay = true, startAt = 0, restart = false, expectedSeq = null } = {}) {
+  // 若点歌等待期静音保活仍在运行，无缝交棒给真实曲目直链，不先 pause 切断后台音频会话。
+  waitKeepalive.stop({ pause: false });
   audio.muted = false;
   audioBoundToken = currentAudioToken();
   audio.src = src;
@@ -1241,6 +1275,7 @@ function bindAndStartTrack(t, src, { autoplay = true, startAt = 0, restart = fal
 
 async function playIndex(i, { autoplay = true, startAt = 0, resume = false, restart = false, forceRefresh = false, outcomeHint = 'switch' } = {}) {
   if (i < 0 || i >= state.queue.length) {
+    waitKeepalive.stop({ pause: true });
     audioBoundToken = '';
     desiredAutoplay = false;
     desiredStartAt = 0;
@@ -1253,6 +1288,7 @@ async function playIndex(i, { autoplay = true, startAt = 0, resume = false, rest
     return;
   }
   if (state.isFollower) {
+    waitKeepalive.stop({ pause: true });
     state.index = i;
     if (Number.isFinite(startAt) && startAt >= 0) serverProgress = startAt;
     silenceFollowerAudio();
@@ -1261,8 +1297,11 @@ async function playIndex(i, { autoplay = true, startAt = 0, resume = false, rest
   }
   desiredAutoplay = Boolean(autoplay);
   desiredStartAt = Number.isFinite(startAt) && startAt > 0 ? startAt : 0;
-  if (!autoplay) pendingAutoResume = false;
-  if (resume && !forceRefresh && audio?.getAttribute('src') && audio.getAttribute('src') !== SILENT_UNLOCK_WAV) {
+  if (!autoplay) {
+    pendingAutoResume = false;
+    waitKeepalive.stop({ pause: true });
+  }
+  if (resume && !forceRefresh && hasRealAudioSrc()) {
     audio.muted = false;
     ensurePlaybackVolume();
     if (Number.isFinite(startAt) && startAt > 0) {
@@ -1317,6 +1356,7 @@ async function playIndex(i, { autoplay = true, startAt = 0, resume = false, rest
       return;
     }
     if (!src) {
+      waitKeepalive.stop({ pause: true });
       if (activePlayLoadSeq === mySeq) {
         playLoadIndex = null;
         suppressPauseSync = false;
@@ -1382,12 +1422,12 @@ function goNext({ userInitiated = false } = {}) {
 function togglePlayback() {
   resetAutoFailureGuard();
   pendingAutoResume = false;
-  const curSrc = audio.getAttribute('src') || '';
-  if ((!curSrc || curSrc === SILENT_UNLOCK_WAV) && state.queue.length) {
+  if (!hasRealAudioSrc() && state.queue.length) {
     playIndex(state.index || 0, { autoplay: true });
     return;
   }
-  if (!curSrc || curSrc === SILENT_UNLOCK_WAV) {
+  if (!hasRealAudioSrc()) {
+    waitKeepalive.stop({ pause: true });
     showAlert('还没有可播放队列');
     return;
   }
@@ -1798,6 +1838,9 @@ function bindHostAskForm() {
     markActivated();
     const message = input.value.trim();
     if (!message || hostAskPending) return;
+    // 在点「发送」的同步手势帧内启动手机端静音保活（若当前未播真实曲目），
+    // 尽量在切后台/锁屏等待主持人选歌期间保住音频会话与 WS；收到新歌/回复/失败/超时后自动释放。
+    const keepaliveStarted = waitKeepalive.start();
     setHostAskPending(true, '', { buttonText: '发送中…' });
     const cur = currentTrack();
     try {
@@ -1817,8 +1860,10 @@ function bindHostAskForm() {
         throw new Error(data.error || `HTTP ${r.status}`);
       }
       input.value = '';
+      if (state.standalone) markStandaloneDirectSession();
       setHostAskPending(true, '已发给主持人，正在为你处理…');
     } catch (err) {
+      if (keepaliveStarted || waitKeepalive.isActive()) waitKeepalive.stop({ pause: true });
       setHostAskPending(false);
       showAlert(`发送给主持人失败：${err.message}`);
     }
@@ -1831,8 +1876,8 @@ export function applyRuntime(runtime, { origin } = {}) {
   // 自己刚 POST 出去的状态又广播回来时，不再 play / pause / playIndex。
   if (isOwnEcho(origin, getClientId())) return;
   if (state.standalone) {
-    // 手机独立播放模式：只在本端空队列时顺手借用一次初始歌单，之后完全不受电脑端广播打断。
-    if (!state.queue.length && Array.isArray(runtime.queue) && runtime.queue.length) {
+    // 手机独立播放模式：只在本端空队列且未进入定向点歌会话时顺手借用一次初始歌单，之后完全不受电脑端广播打断。
+    if (!state.queue.length && !isStandaloneDirectSession() && Array.isArray(runtime.queue) && runtime.queue.length) {
       if ('activeAgent' in runtime) activeAgent = runtime.activeAgent || null;
       rememberQueueMeta(runtime);
       state.queue = runtime.queue;
@@ -1916,7 +1961,10 @@ export function applyExternalQueue({ mode, tracks, say, reason, queuedAt: at, ag
   if (state.standalone && !targetClientId && state.queue.length > 0) return;
   const list = Array.isArray(tracks) ? tracks.filter(track => track && track.title) : [];
   if (!list.length) return;
-  if (targetClientId === getClientId()) setHostAskPending(false);
+  if (targetClientId === getClientId()) {
+    markStandaloneDirectSession();
+    setHostAskPending(false);
+  }
   if (agentName || agentId) {
     activeAgent = { id: agentId || null, name: agentName || agentId || null };
   }
@@ -1926,17 +1974,19 @@ export function applyExternalQueue({ mode, tracks, say, reason, queuedAt: at, ag
   if (reason) lastReason = reason;
   if (at) queuedAt = at;
   paintHostChrome();
+  const loadingTrack = playLoadIndex != null && desiredAutoplay;
   const plan = planExternalPlayback({
     queueLength: state.queue.length,
-    hasSrc: Boolean(audio?.getAttribute?.('src') || audio?.src),
+    hasSrc: hasRealAudioSrc() || loadingTrack,
     ended: Boolean(audio?.ended),
-    paused: Boolean(audio?.paused),
+    paused: waitKeepalive.isActive() ? true : (loadingTrack ? false : Boolean(audio?.paused)),
     index: state.index,
   }, { mode, incoming: list.length });
   if (mode === 'append') {
     state.queue = [...state.queue, ...list];
   } else {
     resetAutoFailureGuard({ clearRefreshed: true });
+    invalidateInFlightPlayLoad();
     state.queue = list;
     state.index = 0;
     state.offset = 0;
@@ -1944,11 +1994,13 @@ export function applyExternalQueue({ mode, tracks, say, reason, queuedAt: at, ag
     state.serverPaused = false;
   }
   if (state.isFollower) {
+    waitKeepalive.stop({ pause: true });
     syncFollowerStage();
     return;
   }
   renderQueuePanel();
   if (!plan.autoplay) {
+    waitKeepalive.stop({ pause: true });
     prefetchNextTrack();
     return;
   }
@@ -1962,15 +2014,18 @@ export function applyExternalQueue({ mode, tracks, say, reason, queuedAt: at, ag
 export function applyClientControl(evt = {}) {
   if (!evt) return;
   if (evt.targetClientId && evt.targetClientId !== getClientId()) return;
-  if (evt.targetClientId === getClientId()) setHostAskPending(false);
+  if (evt.targetClientId === getClientId()) {
+    markStandaloneDirectSession();
+    setHostAskPending(false);
+  }
   if (evt.say) setHostLineText(evt.say);
   const cmd = String(evt.command || '').trim().toLowerCase();
   if (!cmd) return;
   if (cmd === 'play') {
-    const curSrc = audio?.getAttribute('src') || '';
-    if ((!curSrc || curSrc === SILENT_UNLOCK_WAV) && state.queue.length) {
+    if (!hasRealAudioSrc() && state.queue.length) {
       playIndex(state.index || 0, { autoplay: true });
     } else if (audio) {
+      waitKeepalive.stop({ pause: false });
       desiredAutoplay = true;
       if (audio.ended) {
         try { audio.currentTime = 0; } catch { /* ignore */ }
@@ -1980,6 +2035,7 @@ export function applyClientControl(evt = {}) {
     return;
   }
   if (cmd === 'pause') {
+    waitKeepalive.stop({ pause: true });
     desiredAutoplay = false;
     pendingAutoResume = false;
     if (audio && !audio.paused) audio.pause();
@@ -2014,6 +2070,14 @@ export function applyClientControl(evt = {}) {
 export function applyHostReply(evt = {}) {
   if (!evt || !evt.text) return;
   if (evt.targetClientId && evt.targetClientId !== getClientId()) return;
+  if (evt.targetClientId === getClientId() || state.standalone) {
+    markStandaloneDirectSession();
+    // 已有在途自动起播任务（如 [external-queue, host-reply] 连发且首曲正在异步取链）时不提前掐断保活，
+    // 交由 bindAndStartTrack 无缝交棒或 playIndex 失败分支兜底释放。
+    if (!(playLoadIndex != null && desiredAutoplay)) {
+      waitKeepalive.stop({ pause: true });
+    }
+  }
   setHostAskPending(false, evt.text);
 }
 
@@ -2080,6 +2144,7 @@ export function applyLeader(leader) {
   state.isFollower = nextFollower;
 
   if (nextFollower) {
+    waitKeepalive.stop({ pause: true });
     setPlayHerePending(false);
     activeSession = null;
     silenceFollowerAudio();
@@ -2136,8 +2201,8 @@ export function initPlayer() {
   document.addEventListener('keydown', markActivated, { capture: true, once: true });
 
   audio.addEventListener('ended', async () => {
-    if (primingGesture || state.isFollower) return;
-    if (audio.getAttribute('src') === SILENT_UNLOCK_WAV) return;
+    if (primingGesture || state.isFollower || waitKeepalive.isActive()) return;
+    if (isPlaceholderAudioSrc(audio.getAttribute('src') || '')) return;
     if (!isAudioBoundToCurrentTrack()) return;
     settleActiveSession('completed');
     if (state.index < state.queue.length - 1) {
@@ -2154,8 +2219,8 @@ export function initPlayer() {
 
   // 歌曲加载失败（URL 过期、代理出错等）→ 先刷新一次直链，仍失败则跳下一首或触发队尾续播（连错熔断）
   audio.addEventListener('error', () => {
-    if (primingGesture || state.isFollower) return;
-    if (audio.getAttribute('src') === SILENT_UNLOCK_WAV) return;
+    if (primingGesture || state.isFollower || waitKeepalive.isActive()) return;
+    if (isPlaceholderAudioSrc(audio.getAttribute('src') || '')) return;
     if (!isAudioBoundToCurrentTrack()) return;
     if (playLoadIndex === state.index + state.offset) playLoadIndex = null;
     handleTrackFailure({
@@ -2168,7 +2233,7 @@ export function initPlayer() {
 
   // 真正开始出声后重置连续自动失败计数与已刷新标记，并预取下一首直链
   audio.addEventListener('playing', () => {
-    if (primingGesture || state.isFollower) return;
+    if (primingGesture || state.isFollower || waitKeepalive.isActive()) return;
     desiredAutoplay = true;
     pendingAutoResume = false;
     resetAutoFailureGuard({ clearRefreshed: true });
@@ -2177,7 +2242,7 @@ export function initPlayer() {
 
   // 只对真实歌曲才清除 alert，避免 TTS 播放时把"酷狗搜索失败"之类的错误提示抹掉
   audio.addEventListener('play',  () => {
-    if (primingGesture) return;
+    if (primingGesture || waitKeepalive.isActive()) return;
     if (state.isFollower) {
       silenceFollowerAudio();
       return;
@@ -2195,8 +2260,8 @@ export function initPlayer() {
     }
   });
   audio.addEventListener('pause', () => {
-    if (primingGesture || state.isFollower) return;
-    if (audio.getAttribute('src') === SILENT_UNLOCK_WAV) return;
+    if (primingGesture || state.isFollower || waitKeepalive.isActive()) return;
+    if (isPlaceholderAudioSrc(audio.getAttribute('src') || '')) return;
     // 队内自然播完时浏览器会先于 ended 触发一次 pause(ended=true)；
     // 紧接着 ended 会同步切到下一首，不提前把播放态和 desiredAutoplay 翻成暂停。
     if (shouldSkipEndedPauseSync({ audioEnded: audio.ended, index: state.index, queueLength: state.queue.length })) {
@@ -2220,11 +2285,11 @@ export function initPlayer() {
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState !== 'visible') return;
     if (!pendingAutoResume || state.isFollower || !desiredAutoplay || !audio?.paused) return;
-    const curSrc = audio.getAttribute('src') || '';
-    if (!curSrc || curSrc === SILENT_UNLOCK_WAV) return;
+    if (!hasRealAudioSrc()) return;
     pendingAutoResume = false;
     attemptPlay();
   });
+  window.addEventListener('pagehide', () => waitKeepalive.stop({ pause: true }));
 
   consolePlayBtn = $('[data-console-control="play-pause"]');
   consoleFavoriteBtn = $('[data-console-control="favorite"]');
@@ -2236,7 +2301,7 @@ export function initPlayer() {
   applyLocalVolume();
 
   audio.addEventListener('timeupdate', () => {
-    if (state.isFollower) return;
+    if (state.isFollower || waitKeepalive.isActive()) return;
     updateSeekBar(audio.currentTime, audio.duration);
     reportProgress();
     if (Number.isFinite(audio.duration) && audio.duration > 0 && (audio.duration - audio.currentTime) <= 30) {
@@ -2244,15 +2309,15 @@ export function initPlayer() {
     }
   });
   audio.addEventListener('durationchange', () => {
-    if (state.isFollower) return;
+    if (state.isFollower || waitKeepalive.isActive()) return;
     updateSeekBar(audio.currentTime, audio.duration);
   });
   audio.addEventListener('loadedmetadata', () => {
-    if (state.isFollower) return;
+    if (state.isFollower || waitKeepalive.isActive()) return;
     updateSeekBar(audio.currentTime, audio.duration);
   });
   audio.addEventListener('seeked', () => {
-    if (state.isFollower) return;
+    if (state.isFollower || waitKeepalive.isActive()) return;
     reportProgress(true);
   });
 
@@ -2318,8 +2383,12 @@ export function initPlayer() {
       const plan = externalUnlockPlan({ queue: state.queue, index: state.index });
       if (plan.dialog) setConsoleDialog(plan.dialog);
       if (plan.playIndex != null) {
-        const resume = Boolean(audio?.getAttribute('src')) && state.index === plan.playIndex;
-        playIndex(plan.playIndex, { autoplay: true, resume, startAt: serverProgress });
+        const resume = hasRealAudioSrc() && state.index === plan.playIndex;
+        playIndex(plan.playIndex, {
+          autoplay: true,
+          resume,
+          startAt: state.standalone ? 0 : serverProgress,
+        });
       }
     });
   }
@@ -2329,6 +2398,7 @@ export function initPlayer() {
     const queue = Array.isArray(e.detail) ? e.detail : [];
     if (!queue.length) return;
     resetAutoFailureGuard({ clearRefreshed: true });
+    invalidateInFlightPlayLoad();
     state.queue = queue;
     state.index = 0;
     state.offset = 0;
@@ -2354,12 +2424,14 @@ export async function syncFromServer(options = {}) {
 async function bootCurrent({ silent = false, keepOverlay = false } = {}) {
   if (location.protocol === 'file:') return;
   // 手机独立播放模式下重连/切回前台时不重置本机队列与播放状态。
-  if (state.standalone && state.queue.length > 0) return;
+  if (state.standalone && (state.queue.length > 0 || isStandaloneDirectSession())) return;
 
   try {
     const r = await fetch('/api/now');
     if (!r.ok) return;
     const data = await r.json();
+    // fetch 期间若手机已提交点歌或通过 WS 离线补发收到定向歌单/回复，绝不用桌面 /api/now 覆写。
+    if (state.standalone && (state.queue.length > 0 || isStandaloneDirectSession())) return;
     const prevQueueLength = state.queue.length;
     const prevAbsoluteIndex = prevQueueLength ? state.index + state.offset : -1;
     const prevTrackKey = prevQueueLength ? trackKey(state.queue[state.index]) : '';
@@ -2415,7 +2487,7 @@ async function bootCurrent({ silent = false, keepOverlay = false } = {}) {
       setStudioTrack(t);
       npBox.classList.remove('hidden');
     }
-    if (data.lastSay) {
+    if (data.lastSay && (!state.standalone || !appliedSay)) {
       setHostLineText(data.lastSay);
     }
     if (state.isFollower) {

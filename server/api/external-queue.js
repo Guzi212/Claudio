@@ -6,6 +6,7 @@ import { writeTracksToPlaylist as defaultWriteTracks } from '../services/kugou-p
 import { markQueueSource } from '../queue-source.js';
 import { synthesize as defaultSynthesize } from '../tts.js';
 import { mojibakeField, mojibakeError, COVER_MISSING_WARNING } from '../utf8-guard.js';
+import { normalizeClientDelivery } from '../client-inbox.js';
 
 export const DEFAULT_PLAYLIST_NAME = 'Claudio推荐';
 const MAX_TRACKS = 100;
@@ -225,7 +226,7 @@ export function mountExternalQueueRoutes(app, deps = {}) {
             agentId,
           });
         }
-        delivered = sendToClient(targetClientId, {
+        const delivery = normalizeClientDelivery(sendToClient(targetClientId, {
           type: 'external-queue',
           targetClientId,
           mode,
@@ -236,8 +237,17 @@ export function mountExternalQueueRoutes(app, deps = {}) {
           source: requestSource,
           agentId,
           agentName,
-        });
-        queueResult = { mode, added: queueItems.length, length: queueItems.length, targetClientId, delivered };
+        }));
+        delivered = delivery.delivered;
+        queueResult = {
+          mode,
+          added: queueItems.length,
+          length: queueItems.length,
+          targetClientId,
+          delivered: delivery.delivered,
+          queued: delivery.queued,
+          pending: delivery.pending,
+        };
       } else {
         const runtime = getRuntime();
         if (!runtime) {

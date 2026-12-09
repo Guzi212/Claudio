@@ -175,6 +175,7 @@ export function bindMediaSession(env = {}) {
   const syncPositionState = (target) => {
     if (!session || typeof session.setPositionState !== 'function') return;
     if (String(target?.tagName || '').toUpperCase() !== 'AUDIO') return;
+    if (target?.dataset?.keepalive === 'true') return;
     const duration = Number(target.duration);
     if (!Number.isFinite(duration) || duration <= 0) return;
     const rawPos = Number(target.currentTime);
@@ -189,6 +190,7 @@ export function bindMediaSession(env = {}) {
   const onMedia = (event) => {
     const target = event?.target;
     if (String(target?.tagName || '').toUpperCase() !== 'AUDIO') return;
+    if (target?.dataset?.keepalive === 'true') return;
     if (event.type === 'play') {
       setPlaybackState(session, 'playing');
       syncPositionState(target);

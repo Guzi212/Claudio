@@ -1,5 +1,6 @@
 import { dbApi as defaultDb } from '../db.js';
 import { applyControl, SCENE_PREF_KEY } from '../playback-control.js';
+import { normalizeClientDelivery } from '../client-inbox.js';
 
 const CLIENT_CONTROL_COMMANDS = new Set(['play', 'pause', 'toggle', 'next', 'prev', 'jump', 'volume']);
 
@@ -22,14 +23,21 @@ export function mountControlRoute(app, deps = {}) {
         return;
       }
       const say = typeof body.say === 'string' ? body.say.trim().slice(0, 300) : '';
-      const delivered = sendToClient(targetClientId, {
+      const delivery = normalizeClientDelivery(sendToClient(targetClientId, {
         type: 'client-control',
         targetClientId,
         command,
         value: body.value ?? body.arg,
         ...(say ? { say } : {}),
+      }));
+      res.json({
+        ok: true,
+        command,
+        targetClientId,
+        delivered: delivery.delivered,
+        queued: delivery.queued,
+        pending: delivery.pending,
       });
-      res.json({ ok: true, command, targetClientId, delivered });
       return;
     }
 
