@@ -3,6 +3,7 @@
 // 后端仅向本机配置的主持人 Webhook 服务单一目标助手投递，
 // 并携带 targetClientId，让主持人选歌与播控精准作用到当前手机，不打断电脑端。
 import fs from 'node:fs';
+import { normalizeClientDelivery } from '../client-inbox.js';
 
 const DEFAULT_WEBHOOK_BASE = 'http://127.0.0.1:18790';
 const DEFAULT_TARGET_ASSISTANT = 'claudio';
@@ -199,9 +200,19 @@ export function mountHostAskRoutes(app, deps = {}) {
       ts: Date.now(),
       ...(targetClientId ? { targetClientId } : {}),
     };
-    const delivered = targetClientId ? sendToClient(targetClientId, event) : null;
-    if (!targetClientId) broadcast(event);
-    res.json({ ok: true, targetClientId: targetClientId || null, delivered });
+    if (targetClientId) {
+      const delivery = normalizeClientDelivery(sendToClient(targetClientId, event));
+      res.json({
+        ok: true,
+        targetClientId,
+        delivered: delivery.delivered,
+        queued: delivery.queued,
+        pending: delivery.pending,
+      });
+      return;
+    }
+    broadcast(event);
+    res.json({ ok: true, targetClientId: null, delivered: null });
   });
 }
 

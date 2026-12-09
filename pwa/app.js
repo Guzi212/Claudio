@@ -192,10 +192,16 @@ function connectWs() {
   let ws = null;
   let attempt = 0;
   let retryTimer = null;
+  let probeTimer = null;
+  let hiddenAt = 0;
   let everConnected = false;
 
   const clearRetry = () => {
     if (retryTimer) { clearTimeout(retryTimer); retryTimer = null; }
+  };
+
+  const clearProbe = () => {
+    if (probeTimer) { clearTimeout(probeTimer); probeTimer = null; }
   };
 
   const scheduleRetry = () => {
@@ -216,7 +222,9 @@ function connectWs() {
       scheduleRetry();
       return;
     }
+    const socket = ws;
     ws.addEventListener('open', () => {
+      if (socket !== ws) return;
       const reconnected = everConnected;
       everConnected = true;
       attempt = 0;
@@ -225,6 +233,8 @@ function connectWs() {
       if (reconnected) syncFromServer({ silent: true, keepOverlay: true });
     });
     ws.addEventListener('close', () => {
+      if (socket !== ws) return;
+      clearProbe();
       setStatus('● 离线');
       applyConnectionState(false);
       // 认领随连接结束即死，旧意图清掉，不留给重连自动复活。
@@ -232,17 +242,22 @@ function connectWs() {
       scheduleRetry();
     });
     ws.addEventListener('error', () => {
-      try { ws.close(); } catch { /* ignore */ }
+      if (socket !== ws) return;
+      clearProbe();
+      try { socket.close(); } catch { /* ignore */ }
     });
     ws.addEventListener('message', ev => {
+      if (socket !== ws) return;
+      clearProbe();
       let evt;
       try { evt = JSON.parse(ev.data); } catch { return; }
+      if (evt.type === 'pong') return;
       if ((evt.type === 'hello' || evt.type === 'state') && evt.runtime) {
-        if (evt.type === 'hello' && ws?.readyState === 1) {
+        if (evt.type === 'hello' && socket.readyState === 1) {
           try {
             // identify 只报身份，不带播放权：断线重连不复活旧意图，
             // 想再接管必须重新点一次「在此设备播放」。
-            ws.send(JSON.stringify({
+            socket.send(JSON.stringify({
               type: 'identify',
               clientId: getClientId(),
               kind: detectClientKind(),
@@ -293,17 +308,53 @@ function connectWs() {
     } catch { /* ignore */ }
   });
 
-  const kick = () => {
-    if (document.visibilityState === 'hidden') return;
-    if (ws && (ws.readyState === 0 || ws.readyState === 1)) return;
+  const forceReconnect = deadSocket => {
+    clearProbe();
+    if (ws === deadSocket) ws = null;
+    try { deadSocket?.close?.(); } catch { /* ignore */ }
     attempt = 0;
     clearRetry();
     open();
   };
-  document.addEventListener('visibilitychange', kick);
-  window.addEventListener('focus', kick);
-  window.addEventListener('online', kick);
-  window.addEventListener('pageshow', ev => { if (ev.persisted) kick(); });
+
+  const probeAlive = () => {
+    if (!ws || ws.readyState !== 1) return;
+    clearProbe();
+    const targetWs = ws;
+    try {
+      targetWs.send(JSON.stringify({ type: 'ping', ts: Date.now() }));
+    } catch {
+      forceReconnect(targetWs);
+      return;
+    }
+    probeTimer = setTimeout(() => {
+      probeTimer = null;
+      if (ws === targetWs && targetWs.readyState === 1) {
+        forceReconnect(targetWs);
+      }
+    }, 2500);
+  };
+
+  const kick = ({ probe = false } = {}) => {
+    if (document.visibilityState === 'hidden') {
+      hiddenAt = Date.now();
+      return;
+    }
+    const wasHidden = hiddenAt > 0;
+    hiddenAt = 0;
+    if (ws && ws.readyState === 1) {
+      if (probe || wasHidden) probeAlive();
+      return;
+    }
+    if (ws && ws.readyState === 0) return;
+    attempt = 0;
+    clearRetry();
+    open();
+  };
+  document.addEventListener('visibilitychange', () => kick());
+  window.addEventListener('focus', () => kick());
+  window.addEventListener('online', () => kick({ probe: true }));
+  window.addEventListener('pageshow', ev => { if (ev.persisted) kick({ probe: true }); });
 
   open();
 }

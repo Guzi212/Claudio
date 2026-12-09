@@ -23,6 +23,7 @@ import {
 } from './services/qq-login.js';
 import { applyProgress, readSavedScene } from './playback-control.js';
 import { createStreamRegistry, leaderBroadcast, progressBroadcast } from './runtime-events.js';
+import { createClientInbox } from './client-inbox.js';
 import { readContinuePool } from './continue-pool.js';
 import { mountContinuePoolRoutes } from './api/continue-pool.js';
 import { mountRuntimeRoutes } from './api/runtime.js';
@@ -150,6 +151,12 @@ export function createApp(options = {}) {
 
   const wss = new WebSocketServer({ noServer: true });
   const wsClients = createStreamRegistry();
+  const clientInbox = createClientInbox({
+    ttlMs: options.inboxTtlMs,
+    maxPerClient: options.inboxMaxPerClient,
+    maxClients: options.inboxMaxClients,
+    now: options.now,
+  });
 
   function broadcast(event) {
     const payload = JSON.stringify(event);
@@ -161,17 +168,44 @@ export function createApp(options = {}) {
   }
 
   function sendToClient(clientId, event) {
+    const id = typeof clientId === 'string' ? clientId.trim() : '';
+    if (!id) return { delivered: 0, queued: false, pending: 0 };
     const payload = JSON.stringify(event);
-    let sent = 0;
-    for (const ws of wsClients.clientsForId(clientId)) {
+    let delivered = 0;
+    for (const ws of wsClients.clientsForId(id)) {
       if (ws.readyState === 1) {
         try {
           ws.send(payload);
-          sent += 1;
+          delivered += 1;
         } catch { /* ignore */ }
       }
     }
-    return sent;
+    if (delivered > 0) {
+      return { delivered, queued: false, pending: clientInbox.pendingCount(id) };
+    }
+    const queued = clientInbox.enqueue(id, event);
+    return { delivered: 0, queued: queued.queued, pending: queued.pending };
+  }
+
+  function flushPendingToClient(clientId, ws) {
+    if (!clientId || !ws || ws.readyState !== 1) return 0;
+    const events = clientInbox.drain(clientId);
+    if (!events.length) return 0;
+    let flushed = 0;
+    for (let i = 0; i < events.length; i += 1) {
+      if (ws.readyState !== 1) {
+        clientInbox.requeueFront(clientId, events.slice(i));
+        break;
+      }
+      try {
+        ws.send(JSON.stringify(events[i]));
+        flushed += 1;
+      } catch {
+        clientInbox.requeueFront(clientId, events.slice(i));
+        break;
+      }
+    }
+    return flushed;
   }
 
   // ────────────────────────────────────────────────────────
@@ -384,16 +418,29 @@ export function createApp(options = {}) {
       return;
     }
     wss.handleUpgrade(req, socket, head, ws => {
+      ws._isAlive = true;
+      ws.on('pong', () => { ws._isAlive = true; });
       const { leader } = wsClients.connect(ws);
       runtime.active = true;
       ws.send(JSON.stringify({ type: 'hello', runtime }));
       broadcast(leaderBroadcast(leader));
       ws.on('message', raw => {
+        ws._isAlive = true;
         let msg;
         try { msg = JSON.parse(raw.toString()); } catch { return; }
+        if (msg?.type === 'ping') {
+          if (ws.readyState === 1) {
+            try { ws.send(JSON.stringify({ type: 'pong', ts: Date.now() })); } catch { /* ignore */ }
+          }
+          return;
+        }
         if (msg?.type === 'identify') {
           const nextLeader = wsClients.identify(ws, msg);
           broadcast(leaderBroadcast(nextLeader));
+          const identifiedId = typeof msg?.clientId === 'string' ? msg.clientId.trim() : '';
+          if (identifiedId && ws.readyState === 1) {
+            flushPendingToClient(identifiedId, ws);
+          }
           return;
         }
         if (msg?.type === 'claim') {
@@ -419,14 +466,24 @@ export function createApp(options = {}) {
     });
   });
 
-  // 保活心跳：经 Tailscale DERP / 手机 NAT 代理时，定期 ping 防止空闲 WS 被静默切断导致手机丢失播放权。
+  // 保活心跳：经 Tailscale DERP / 手机 NAT 代理时，定期 ping 防止空闲 WS 被静默切断；
+  // 连续一整轮未收到 pong 的半开僵死连接主动断开，确保后续定向推歌及时落入离线暂存而非丢进黑洞。
+  const wsPingIntervalMs = Number.isFinite(options.wsPingIntervalMs) && options.wsPingIntervalMs > 0
+    ? options.wsPingIntervalMs
+    : 20_000;
   const wsPingTimer = setInterval(() => {
-    for (const ws of wsClients.clients()) {
+    for (const ws of Array.from(wsClients.clients())) {
+      if (ws._isAlive === false) {
+        try { ws.terminate(); } catch { /* ignore */ }
+        continue;
+      }
       if (ws.readyState === 1) {
+        ws._isAlive = false;
         try { ws.ping(); } catch { /* ignore */ }
       }
     }
-  }, 25_000);
+    clientInbox.prune();
+  }, wsPingIntervalMs);
   wsPingTimer.unref?.();
   wss.on('close', () => clearInterval(wsPingTimer));
 
@@ -440,6 +497,8 @@ export function createApp(options = {}) {
     wss,
     runtime,
     broadcast,
+    sendToClient,
+    clientInbox,
     db,
     stopBackground,
   };
