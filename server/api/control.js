@@ -2,7 +2,17 @@ import { dbApi as defaultDb } from '../db.js';
 import { applyControl, SCENE_PREF_KEY } from '../playback-control.js';
 import { normalizeClientDelivery } from '../client-inbox.js';
 
-const CLIENT_CONTROL_COMMANDS = new Set(['play', 'pause', 'toggle', 'next', 'prev', 'jump', 'volume']);
+const CLIENT_CONTROL_COMMANDS = new Set(['play', 'pause', 'toggle', 'next', 'prev', 'jump', 'volume', 'loop', 'auto-continue']);
+
+function normalizeToggleControlValue(raw) {
+  if (raw == null || raw === '') return 'toggle';
+  if (typeof raw === 'boolean') return raw;
+  const s = String(raw).trim().toLowerCase();
+  if (s === 'toggle') return 'toggle';
+  if (s === '1' || s === 'true' || s === 'on' || s === 'yes') return true;
+  if (s === '0' || s === 'false' || s === 'off' || s === 'no') return false;
+  return null;
+}
 
 export function mountControlRoute(app, deps = {}) {
   const db = deps.db || defaultDb;
@@ -22,17 +32,27 @@ export function mountControlRoute(app, deps = {}) {
         res.status(400).json({ ok: false, error: `不支持的定向指令: ${command || '(empty)'}` });
         return;
       }
+      let value = body.value ?? body.arg;
+      if (command === 'loop' || command === 'auto-continue') {
+        const normalized = normalizeToggleControlValue(value);
+        if (normalized == null) {
+          res.status(400).json({ ok: false, error: `${command} 的 value 必须是布尔值、on/off 或 toggle` });
+          return;
+        }
+        value = normalized;
+      }
       const say = typeof body.say === 'string' ? body.say.trim().slice(0, 300) : '';
       const delivery = normalizeClientDelivery(sendToClient(targetClientId, {
         type: 'client-control',
         targetClientId,
         command,
-        value: body.value ?? body.arg,
+        value,
         ...(say ? { say } : {}),
       }));
       res.json({
         ok: true,
         command,
+        ...(command === 'loop' || command === 'auto-continue' ? { value } : {}),
         targetClientId,
         delivered: delivery.delivered,
         queued: delivery.queued,

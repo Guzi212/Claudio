@@ -1,6 +1,6 @@
 // 极简 service worker：只缓存壳层（HTML/CSS/JS），不缓存音频和 /api/*
-const CACHE = 'claudio-shell-v44';
-const SHELL_DIGEST = 'fa084e8a578225f4';
+const CACHE = 'claudio-shell-v45';
+const SHELL_DIGEST = 'f1b538dfba7d4d47';
 const SHELL = [
   '/', '/index.html', '/app.js', '/session-url.js', '/theme-store.js', '/host-mood.js', '/volume-memory.js', '/client-id.js', '/leader-claim.js', '/mobile-mode.js', '/media-session.js', '/styles.css', '/manifest.json', '/icon.svg',
   '/assets/ink/landscape-wide.webp', '/assets/ink/landscape-tall.webp', '/assets/ink/paper.webp',

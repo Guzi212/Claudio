@@ -5,6 +5,9 @@ import { showAlert, clearAlert, toast } from './ui.js';
 import { planExternalPlayback } from '../external-playback.js';
 import { claimPlayLoad, isOwnEcho, planRuntimeSync } from '../runtime-sync.js';
 import {
+  collectExcludeTrackIds,
+  findLoopStartIndex,
+  parseToggleControlValue,
   peekCachedTrackSrc,
   planTrackFailure,
   resolveBootProgress,
@@ -12,6 +15,7 @@ import {
   shouldFlushPendingEnd,
   shouldPrefetchNextTrack,
   shouldSkipEndedPauseSync,
+  trimStandaloneQueue,
 } from '../playback-recovery.js';
 import {
   externalUnlockPlan,
@@ -57,6 +61,8 @@ const state = {
   offset: 0,
   continuePoolActive: false,
   standalone: detectStandaloneMobile(),
+  standaloneAutoContinue: true,
+  standaloneLoop: true,
   isFollower: false,
   serverPaused: false,
   serverDuration: 0,
@@ -307,6 +313,8 @@ const prefetchInFlight = new Map();
 let pendingEndReport = null;
 let activeEndReportKey = '';
 let endFallbackTimer = null;
+let standaloneQueueGeneration = 0;
+let standaloneContinueInFlight = null;
 function markActivated() { userActivated = true; }
 
 function currentAudioToken() {
@@ -490,6 +498,92 @@ async function reportQueueEnd({ index = state.index, offset = state.offset, trac
   }
 }
 
+function canStandaloneContinueAtEnd() {
+  if (!state.standalone || state.isFollower || !state.queue.length) return false;
+  if (state.standaloneAutoContinue) return true;
+  return Boolean(state.standaloneLoop && findLoopStartIndex(state.queue) >= 0);
+}
+
+// 手机独立端队尾续播与兜底列表循环：
+// 1. 优先向服务端 /api/runtime/continue 按本机 clientId 隔离拉取下一批不重复曲目（不干扰电脑端全局 runtime）；
+// 2. 当后端续播池为空、耗尽、关闭或网络失败时，自动降级为前端本地列表循环（回到首支非 TTS 歌曲继续播放）。
+async function continueStandaloneQueue({ reason = 'ended', outcomeHint = 'switch' } = {}) {
+  if (!state.standalone || state.isFollower || !state.queue.length) return false;
+  if (standaloneContinueInFlight) return standaloneContinueInFlight;
+
+  const generation = standaloneQueueGeneration;
+  const startIndex = state.index;
+  const startQueueLen = state.queue.length;
+  const startTrack = state.queue[startIndex];
+  const startTrackKey = trackKey(startTrack);
+
+  const task = (async () => {
+    const queueStillMatches = () => (
+      state.standalone
+      && !state.isFollower
+      && generation === standaloneQueueGeneration
+      && state.index === startIndex
+      && state.queue.length === startQueueLen
+      && trackKey(state.queue[state.index]) === startTrackKey
+    );
+
+    if (state.standaloneAutoContinue) {
+      let data = null;
+      try {
+        const res = await fetch('/api/runtime/continue', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            clientId: getClientId(),
+            excludeIds: collectExcludeTrackIds(state.queue),
+            currentTrackId: trackResolvableId(startTrack) || startTrackKey,
+          }),
+        });
+        if (res.ok) data = await res.json().catch(() => null);
+      } catch {
+        data = null;
+      }
+
+      if (!queueStillMatches()) return false;
+      if (data && 'continuePool' in data) {
+        rememberQueueMeta({ continuePool: data.continuePool });
+      }
+      if (data?.ok && data?.continued && Array.isArray(data.tracks) && data.tracks.length) {
+        const incoming = data.tracks.filter(t => t && t.title);
+        if (incoming.length) {
+          const trimmed = trimStandaloneQueue(state.queue, 20);
+          const nextIndex = trimmed.queue.length;
+          state.queue = [...trimmed.queue, ...incoming];
+          state.offset += trimmed.removed;
+          renderQueuePanel();
+          await playIndex(nextIndex, { autoplay: true, restart: false, outcomeHint });
+          return true;
+        }
+      }
+    }
+
+    if (!queueStillMatches()) return false;
+    if (state.standaloneLoop) {
+      const loopIdx = findLoopStartIndex(state.queue);
+      if (loopIdx >= 0) {
+        // 单曲队列播放失败时不再对着同一首坏曲盲目自循环，交由错误提示止损。
+        if (reason === 'error' && loopIdx === state.index) return false;
+        await playIndex(loopIdx, { autoplay: true, restart: true, outcomeHint });
+        return true;
+      }
+    }
+    return false;
+  })();
+
+  standaloneContinueInFlight = task;
+  try {
+    return await task;
+  } finally {
+    if (standaloneContinueInFlight === task) standaloneContinueInFlight = null;
+  }
+}
+
 async function handleTrackFailure({ reason, canRefresh = false, autoplay = true, startAt = 0 } = {}) {
   const t = currentTrack();
   const token = currentAudioToken();
@@ -500,6 +594,7 @@ async function handleTrackFailure({ reason, canRefresh = false, autoplay = true,
     alreadyRefreshed: Boolean(token) && refreshedTrackTokens.has(token),
     continuePoolActive: state.continuePoolActive,
     standalone: state.standalone,
+    standaloneContinueEnabled: canStandaloneContinueAtEnd(),
     autoplay,
     consecutiveFailures: consecutiveAutoFailures,
   });
@@ -520,7 +615,9 @@ async function handleTrackFailure({ reason, canRefresh = false, autoplay = true,
     return true;
   }
   if (decision.action === 'continue-end') {
-    const continued = await reportQueueEnd();
+    const continued = state.standalone
+      ? await continueStandaloneQueue({ reason: 'error' })
+      : await reportQueueEnd();
     if (!continued && state.index >= state.queue.length - 1) showAlert(reason);
     return continued;
   }
@@ -909,7 +1006,7 @@ function bindFeedback() {
         reportDislikeTelemetry(track);
         paintFeedback();
         triggerHostFlash('dislike');
-        if (state.index < state.queue.length - 1 || (state.continuePoolActive && !state.standalone && !state.isFollower)) goNext();
+        if (state.index < state.queue.length - 1 || (!state.isFollower && (state.standalone ? canStandaloneContinueAtEnd() : state.continuePoolActive))) goNext();
         return;
       }
       postFeedback('like', track);
@@ -1118,10 +1215,20 @@ async function resolveAudioSrc(track, { forceRefresh = false } = {}) {
 
 function prefetchNextTrack() {
   if (!audio || state.isFollower) return;
-  const nextTrack = state.queue[state.index + 1] || null;
+  let nextTrack = state.queue[state.index + 1] || null;
+  let effectiveIndex = state.index;
+  // 手机独立端播到最后一首且启用了兜底本地列表循环（且当前无已知续播池）时，提前预取循环回首曲直链，
+  // 保证息屏/后台切回第 1 首时同样命中零 await 同步快路径。
+  if (!nextTrack && state.standalone && state.standaloneLoop && !state.continuePoolActive && state.queue.length > 1) {
+    const loopIdx = findLoopStartIndex(state.queue);
+    if (loopIdx >= 0 && loopIdx !== state.index) {
+      nextTrack = state.queue[loopIdx] || null;
+      effectiveIndex = 0;
+    }
+  }
   const compact = needsRemoteCompactAudio(nextTrack);
   if (!shouldPrefetchNextTrack({
-    index: state.index,
+    index: effectiveIndex,
     queueLength: state.queue.length,
     isFollower: state.isFollower,
     nextTrack,
@@ -1395,6 +1502,18 @@ function goNext({ userInitiated = false } = {}) {
     playIndex(state.index + 1, { outcomeHint });
     return;
   }
+  if (state.queue.length && state.standalone && !state.isFollower) {
+    if (canStandaloneContinueAtEnd()) {
+      continueStandaloneQueue({ reason: 'next', outcomeHint }).then(continued => {
+        if (!continued && state.index >= state.queue.length - 1) {
+          showAlert('已经是最后一首');
+        }
+      });
+      return;
+    }
+    showAlert('已经是最后一首');
+    return;
+  }
   if (state.queue.length && state.continuePoolActive && !state.standalone && !state.isFollower) {
     const beforeAbs = state.index + state.offset;
     fetch('/api/control', {
@@ -1510,9 +1629,11 @@ function renderQueuePanel() {
     upcoming.push({ track, index: i });
   }
   if (count) {
-    if (upcoming.length === 0 && state.continuePoolActive) {
+    if (upcoming.length === 0 && state.continuePoolActive && (!state.standalone || state.standaloneAutoContinue)) {
       const poolCount = state.continuePoolSize || state.continuePoolRemaining;
       count.textContent = poolCount > 0 ? `待续播 · 续播池 ${poolCount} 首` : '待续播 · 续播池就绪';
+    } else if (upcoming.length === 0 && state.standalone && state.standaloneLoop && findLoopStartIndex(state.queue) >= 0) {
+      count.textContent = '列表循环';
     } else {
       count.textContent = `${upcoming.length} 首`;
     }
@@ -1871,12 +1992,18 @@ function bindHostAskForm() {
 }
 
 // 服务端 WS 推 runtime 时同步进本地状态（仅当本地没有超前播放）
-export function applyRuntime(runtime, { origin } = {}) {
+export function applyRuntime(runtime, { origin, targetClientId } = {}) {
   if (!runtime) return;
+  if (targetClientId && targetClientId !== getClientId()) return;
   // 自己刚 POST 出去的状态又广播回来时，不再 play / pause / playIndex。
   if (isOwnEcho(origin, getClientId())) return;
   if (state.standalone) {
-    // 手机独立播放模式：只在本端空队列且未进入定向点歌会话时顺手借用一次初始歌单，之后完全不受电脑端广播打断。
+    // 手机独立播放模式：始终同步续播池状态元数据以便队列面板展示；
+    // 但只在本端空队列且未进入定向点歌会话时顺手借用一次初始歌单，之后完全不受电脑端广播打断。
+    if ('continuePool' in runtime) {
+      rememberQueueMeta({ continuePool: runtime.continuePool });
+      if (state.queue.length) renderQueuePanel();
+    }
     if (!state.queue.length && !isStandaloneDirectSession() && Array.isArray(runtime.queue) && runtime.queue.length) {
       if ('activeAgent' in runtime) activeAgent = runtime.activeAgent || null;
       rememberQueueMeta(runtime);
@@ -1955,7 +2082,7 @@ export function applyRuntime(runtime, { origin } = {}) {
 }
 
 // 外部 bot 推来的歌。replace 接管当前队列；append 只在没在播时开播。
-export function applyExternalQueue({ mode, tracks, say, reason, queuedAt: at, agentId, agentName, targetClientId } = {}) {
+export function applyExternalQueue({ mode, tracks, say, reason, queuedAt: at, agentId, agentName, targetClientId, autoContinue, loop } = {}) {
   if (targetClientId && targetClientId !== getClientId()) return;
   // 手机独立播放模式下，忽略非定向给本机的全局电脑点歌（除非本机还没歌）。
   if (state.standalone && !targetClientId && state.queue.length > 0) return;
@@ -1964,6 +2091,8 @@ export function applyExternalQueue({ mode, tracks, say, reason, queuedAt: at, ag
   if (targetClientId === getClientId()) {
     markStandaloneDirectSession();
     setHostAskPending(false);
+    if (typeof autoContinue === 'boolean') state.standaloneAutoContinue = autoContinue;
+    if (typeof loop === 'boolean') state.standaloneLoop = loop;
   }
   if (agentName || agentId) {
     activeAgent = { id: agentId || null, name: agentName || agentId || null };
@@ -1985,6 +2114,7 @@ export function applyExternalQueue({ mode, tracks, say, reason, queuedAt: at, ag
   if (mode === 'append') {
     state.queue = [...state.queue, ...list];
   } else {
+    standaloneQueueGeneration += 1;
     resetAutoFailureGuard({ clearRefreshed: true });
     invalidateInFlightPlayLoad();
     state.queue = list;
@@ -2064,6 +2194,22 @@ export function applyClientControl(evt = {}) {
   if (cmd === 'volume') {
     const vol = Number(evt.value);
     if (Number.isFinite(vol)) applyHeardVolume(Math.max(0, Math.min(100, Math.round(vol))));
+    return;
+  }
+  if (cmd === 'loop') {
+    const next = parseToggleControlValue(evt.value, state.standaloneLoop);
+    if (next != null) {
+      state.standaloneLoop = next;
+      renderQueuePanel();
+    }
+    return;
+  }
+  if (cmd === 'auto-continue') {
+    const next = parseToggleControlValue(evt.value, state.standaloneAutoContinue);
+    if (next != null) {
+      state.standaloneAutoContinue = next;
+      renderQueuePanel();
+    }
   }
 }
 
@@ -2209,8 +2355,16 @@ export function initPlayer() {
       playIndex(state.index + 1);
       return;
     } else if (state.queue.length) {
-      // 队尾先让服务端接续播池；WS 漏广播或瞬断时自动重试并回拉。
-      await reportQueueEnd();
+      if (state.standalone) {
+        const continued = await continueStandaloneQueue({ reason: 'ended' });
+        if (!continued) {
+          desiredAutoplay = false;
+          updatePlayButtons(false);
+        }
+      } else {
+        // 队尾先让服务端接续播池；WS 漏广播或瞬断时自动重试并回拉。
+        await reportQueueEnd();
+      }
     } else {
       npBox.classList.add('hidden');
       syncToServer(state.index, { paused: true });
@@ -2264,7 +2418,8 @@ export function initPlayer() {
     if (isPlaceholderAudioSrc(audio.getAttribute('src') || '')) return;
     // 队内自然播完时浏览器会先于 ended 触发一次 pause(ended=true)；
     // 紧接着 ended 会同步切到下一首，不提前把播放态和 desiredAutoplay 翻成暂停。
-    if (shouldSkipEndedPauseSync({ audioEnded: audio.ended, index: state.index, queueLength: state.queue.length })) {
+    if (shouldSkipEndedPauseSync({ audioEnded: audio.ended, index: state.index, queueLength: state.queue.length })
+      || (audio.ended && state.standalone && canStandaloneContinueAtEnd())) {
       return;
     }
     updatePlayButtons(false);
@@ -2397,6 +2552,7 @@ export function initPlayer() {
   window.addEventListener('claudio:queue-replace', e => {
     const queue = Array.isArray(e.detail) ? e.detail : [];
     if (!queue.length) return;
+    standaloneQueueGeneration += 1;
     resetAutoFailureGuard({ clearRefreshed: true });
     invalidateInFlightPlayLoad();
     state.queue = queue;

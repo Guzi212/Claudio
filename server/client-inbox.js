@@ -27,9 +27,11 @@ function normalizeClientId(clientId) {
   return typeof clientId === 'string' ? clientId.trim() : '';
 }
 
+const COLLAPSIBLE_PREF_CONTROLS = new Set(['volume', 'loop', 'auto-continue']);
+
 function isQueueBoundControl(event) {
   if (!event || event.type !== 'client-control') return false;
-  return event.command !== 'volume';
+  return !COLLAPSIBLE_PREF_CONTROLS.has(event.command);
 }
 
 function isPlayPauseControl(event) {
@@ -141,6 +143,8 @@ export function createClientInbox({
             ...(event.queuedAt ? { queuedAt: event.queuedAt } : {}),
             ...(event.agentId ? { agentId: event.agentId } : {}),
             ...(event.agentName ? { agentName: event.agentName } : {}),
+            ...(typeof event.autoContinue === 'boolean' ? { autoContinue: event.autoContinue } : {}),
+            ...(typeof event.loop === 'boolean' ? { loop: event.loop } : {}),
           };
           last.queuedAt = t;
           last.expiresAt = expiresAt;
@@ -148,10 +152,13 @@ export function createClientInbox({
           bucket.items.push({ event, queuedAt: t, expiresAt });
         }
       }
-    } else if (event.type === 'client-control' && event.command === 'volume') {
+    } else if (event.type === 'client-control' && COLLAPSIBLE_PREF_CONTROLS.has(event.command)) {
       bucket.items = items.filter(entry =>
-        !(entry.event?.type === 'client-control' && entry.event?.command === 'volume'),
+        !(entry.event?.type === 'client-control' && entry.event?.command === event.command),
       );
+      bucket.items.push({ event, queuedAt: t, expiresAt });
+    } else if (event.type === 'continue-pool') {
+      bucket.items = items.filter(entry => entry.event?.type !== 'continue-pool');
       bucket.items.push({ event, queuedAt: t, expiresAt });
     } else if (isPlayPauseControl(event)) {
       const last = items[items.length - 1];
