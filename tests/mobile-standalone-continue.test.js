@@ -204,6 +204,55 @@ describe('后端手机独立端续播隔离与专属池单元测试', () => {
     expect(exhausted.continuePool.active).toBe(false);
   });
 
+  it('尾批不足 batchSize 时不越圈推进游标，开启新一轮循环从头返回 [T0..T4] 而非立即重放刚听完的 [T7..T9]', () => {
+    const tracks = Array.from({ length: 10 }, (_, i) => ({
+      title: `曲${i}`,
+      artist: `歌手${i}`,
+      kugouId: `T${i}`,
+      cover: '',
+    }));
+    const runtime = {
+      queue: [],
+      index: 0,
+      continuePool: {
+        name: '十首顺序池',
+        source: 'claudio-dj',
+        shuffle: false,
+        loop: true,
+        batchSize: 5,
+        cursor: 0,
+        setAt: '2026-12-09T08:00:00.000Z',
+        lastContinuedAt: null,
+        continuedCount: 0,
+        tracks,
+      },
+    };
+
+    const batch1 = takeContinueBatchForClient(runtime, 'phone-seq', {
+      excludeIds: ['T0', 'T1'],
+      currentTrackId: 'T1',
+    });
+    expect(batch1.tracks.map(t => t.kugouId)).toEqual(['T2', 'T3', 'T4', 'T5', 'T6']);
+    expect(batch1.continuePool.cursor).toBe(7);
+
+    // 第 2 批只剩 [T7, T8, T9]（不足 batchSize=5），扫完后游标必须停在 0，不能多推整圈回到 7
+    const batch2 = takeContinueBatchForClient(runtime, 'phone-seq', {
+      excludeIds: ['T0', 'T1', 'T2', 'T3', 'T4', 'T5', 'T6'],
+      currentTrackId: 'T6',
+    });
+    expect(batch2.tracks.map(t => t.kugouId)).toEqual(['T7', 'T8', 'T9']);
+    expect(batch2.continuePool.cursor).toBe(0);
+
+    // 第 3 批全池均已播过，开启新一轮循环必须从 T0 开始，严禁重放刚听完的 [T7, T8, T9]
+    const batch3 = takeContinueBatchForClient(runtime, 'phone-seq', {
+      excludeIds: ['T0', 'T1', 'T2', 'T3', 'T4', 'T5', 'T6', 'T7', 'T8', 'T9'],
+      currentTrackId: 'T9',
+    });
+    expect(batch3.continued).toBe(true);
+    expect(batch3.tracks.map(t => t.kugouId)).toEqual(['T0', 'T1', 'T2', 'T3', 'T4']);
+    expect(batch3.continuePool.cursor).toBe(5);
+  });
+
   it('client-inbox 保留 loop / auto-continue 偏好控制跨 replace 不丢并折叠重复，合并 append 保留开关', () => {
     const inbox = createClientInbox();
     inbox.enqueue('phone-1', { type: 'client-control', command: 'loop', value: false });
@@ -647,10 +696,18 @@ async function mountPlayerHarness({ standalone = true, fetchHandler = null } = {
     if (String(url).startsWith('/api/music/track-url')) {
       const parsed = new URL(`https://radio.example.test${url}`);
       const hash = parsed.searchParams.get('hash') || 'x';
+      const q = parsed.searchParams.get('quality') || '';
+      const isCompact = q === '128';
       return {
         ok: true,
         status: 200,
-        json: async () => ({ ok: true, url: `/api/proxy?u=${encodeURIComponent(hash)}.mp3`, audioQuality: '128' }),
+        json: async () => ({
+          ok: true,
+          url: isCompact
+            ? `/api/proxy?u=${encodeURIComponent(hash)}-128.mp3`
+            : `/api/proxy?u=${encodeURIComponent(hash)}.flac`,
+          audioQuality: isCompact ? '128' : 'flac',
+        }),
       };
     }
     if (String(url).startsWith('/api/settings') || String(url).startsWith('/api/memory/brief')) {
@@ -665,7 +722,7 @@ async function mountPlayerHarness({ standalone = true, fetchHandler = null } = {
   Object.defineProperty(globalThis, 'fetch', { configurable: true, value: defaultFetch });
   Object.defineProperty(globalThis, 'sessionStorage', { configurable: true, value: storageObj(sessionStore) });
   Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: storageObj(localStore) });
-  Object.defineProperty(globalThis, 'Element', { configurable: true, value: { prototype: {} } });
+  Object.defineProperty(globalThis, 'Element', { configurable: true, value: class FakeElement {} });
 
   vi.resetModules();
   const clientMod = await import('../pwa/client-id.js');
@@ -899,6 +956,127 @@ describe('player.js 手机独立端队尾自动续播与兜底列表循环行为
     await flushMicrotasks(12);
     expect(h.elements.get('np-title').textContent).toBe('新定向歌');
     expect(h.audio.src).toBe('/api/proxy?u=new.mp3');
+  });
+
+  it('远程独立端续播懒解析曲目统一走 quality=128&sync=0，且首曲播完在同一 ended 同步帧内命中 _remoteAudioUrl 切第 2 首', async () => {
+    const h = await mountPlayerHarness({
+      standalone: true,
+      fetchHandler: async url => {
+        if (url === '/api/runtime/continue') {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              ok: true,
+              continued: true,
+              tracks: [
+                { title: '懒曲一', artist: '歌手A', kugouId: 'h-lazy-1', audioUrl: null, source: 'continue-pool' },
+                { title: '懒曲二', artist: '歌手B', kugouId: 'h-lazy-2', audioUrl: null, source: 'continue-pool' },
+              ],
+              continuePool: { name: '午间池', size: 10, remaining: 8, setAt: '2026-12-09T08:00:00.000Z', loop: true, shuffle: false, active: true },
+            }),
+          };
+        }
+        return undefined;
+      },
+    });
+    cleanups.push(h.cleanup);
+
+    h.player.applyExternalQueue({
+      targetClientId: h.clientId,
+      mode: 'replace',
+      tracks: [
+        { title: '起点曲', artist: '歌手0', kugouId: 'h-0', audioUrl: '/api/proxy?u=0-128.mp3', audioQuality: '128' },
+      ],
+    });
+    // 等待队尾预取批次与《懒曲一》128k 直链预热完成
+    await flushMicrotasks(16);
+
+    // 桌面端广播未变更定义的 continuePool 时，不得清空手机已预热的队尾批次
+    const continueCallsBeforeBroadcast = h.fetchCalls.filter(c => c.url === '/api/runtime/continue').length;
+    h.player.applyRuntime({
+      continuePool: { name: '午间池', size: 10, remaining: 5, setAt: '2026-12-09T08:00:00.000Z', loop: true, shuffle: false, active: true },
+      queue: [{ title: '电脑曲', artist: 'PC', kugouId: 'pc-1' }],
+    });
+    await flushMicrotasks(4);
+    expect(h.fetchCalls.filter(c => c.url === '/api/runtime/continue').length).toBe(continueCallsBeforeBroadcast);
+
+    // 触发起点曲 ended：不 await 任何微任务，验证同步帧内直接换 src 并调用 audio.play()
+    const playsBeforeTailEnd = h.audio.play.mock.calls.length;
+    triggerAudioEnded(h.audio);
+    expect(h.elements.get('np-title').textContent).toBe('懒曲一');
+    expect(h.audio.src).toBe('/api/proxy?u=h-lazy-1-128.mp3');
+    expect(h.audio.paused).toBe(false);
+    expect(h.audio.ended).toBe(false);
+    expect(h.audio.play.mock.calls.length).toBe(playsBeforeTailEnd + 1);
+    // 下一宏任务（模拟 media-session.js setTimeout(..., 0)）仍保持播放态不闪报 paused
+    await new Promise(r => setTimeout(r, 0));
+    expect(h.audio.paused).toBe(false);
+    expect(h.audio.ended).toBe(false);
+
+    // 核对《懒曲一》与预取的《懒曲二》均携带 quality=128&sync=0（绝不误拉无损 .flac）
+    h.audio.dispatchEvent({ type: 'playing', target: h.audio });
+    await flushMicrotasks(12);
+    const trackUrlCalls = h.fetchCalls.filter(c => c.url.startsWith('/api/music/track-url'));
+    expect(trackUrlCalls.some(c => c.url.includes('hash=h-lazy-1') && c.url.includes('quality=128') && c.url.includes('sync=0'))).toBe(true);
+    expect(trackUrlCalls.some(c => c.url.includes('hash=h-lazy-2') && c.url.includes('quality=128') && c.url.includes('sync=0'))).toBe(true);
+    expect(trackUrlCalls.some(c => !c.url.includes('quality=128'))).toBe(false);
+
+    // 《懒曲一》播完切《懒曲二》：必须在 ended 同步帧内直接命中 _remoteAudioUrl，不再发第二次取链请求
+    const trackUrlCountBeforeNext = h.fetchCalls.filter(c => c.url.startsWith('/api/music/track-url')).length;
+    const playsBeforeSecond = h.audio.play.mock.calls.length;
+    triggerAudioEnded(h.audio);
+    expect(h.elements.get('np-title').textContent).toBe('懒曲二');
+    expect(h.audio.src).toBe('/api/proxy?u=h-lazy-2-128.mp3');
+    expect(h.audio.paused).toBe(false);
+    expect(h.audio.ended).toBe(false);
+    expect(h.audio.play.mock.calls.length).toBe(playsBeforeSecond + 1);
+    expect(h.fetchCalls.filter(c => c.url.startsWith('/api/music/track-url')).length).toBe(trackUrlCountBeforeNext);
+  });
+
+  it('无续播池降级本地列表循环时，队尾 ended 同样在零 await 同步帧内换源起播且 setTimeout(0) 不闪报 paused', async () => {
+    const h = await mountPlayerHarness({
+      standalone: true,
+      fetchHandler: async url => {
+        if (url === '/api/runtime/continue') {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ ok: true, continued: false, tracks: [], reason: 'empty_pool', continuePool: null }),
+          };
+        }
+        return undefined;
+      },
+    });
+    cleanups.push(h.cleanup);
+
+    h.player.applyExternalQueue({
+      targetClientId: h.clientId,
+      mode: 'replace',
+      tracks: [
+        { title: '🔊 开场白', artist: 'Claudio', audioUrl: '/tts/intro.mp3', isTts: true },
+        { title: '首曲晴天', artist: '周杰伦', kugouId: 'h-qt-flac', audioUrl: '/api/proxy?u=qt.flac', audioQuality: 'flac' },
+        { title: '尾曲稻香', artist: '周杰伦', kugouId: 'h-dx-128', audioUrl: '/api/proxy?u=dx-128.mp3', audioQuality: '128' },
+      ],
+    });
+    await flushMicrotasks(12);
+
+    // 切到队尾曲《尾曲稻香》并等待后台预取确认 empty_pool 且预热《首曲晴天》128k 直链
+    h.player.applyClientControl({ targetClientId: h.clientId, command: 'jump', value: 2 });
+    await flushMicrotasks(16);
+
+    // 不 await 任何微任务，直接触发队尾 ended 验证零 await 同步循环回《首曲晴天》
+    const playsBeforeLoop = h.audio.play.mock.calls.length;
+    triggerAudioEnded(h.audio);
+    expect(h.elements.get('np-title').textContent).toBe('首曲晴天');
+    expect(h.audio.src).toBe('/api/proxy?u=h-qt-flac-128.mp3');
+    expect(h.audio.paused).toBe(false);
+    expect(h.audio.ended).toBe(false);
+    expect(h.audio.play.mock.calls.length).toBe(playsBeforeLoop + 1);
+
+    await new Promise(r => setTimeout(r, 0));
+    expect(h.audio.paused).toBe(false);
+    expect(h.audio.ended).toBe(false);
   });
 
   it('非独立桌面模式队尾仍上报 /api/runtime/state，不走独立端 /api/runtime/continue', async () => {

@@ -221,6 +221,10 @@ export function takeContinueBatchForClient(runtime, clientId, {
   };
 
   // 第一轮：优先挑当前队列尚未出现过的不重复曲目。
+  // 循环模式下记录每次成功入批后的游标与曲目顺序快照，扫尾空扫结束时回滚到最后一次命中位置，
+  // 防止尾批不足 batchSize 时游标多推整圈导致下一轮循环立即重放刚听完的尾批曲目。
+  let committedCursor = state.cursor;
+  let committedTracks = state.loop && state.shuffle ? [...state.tracks] : null;
   const maxFirstPass = state.loop ? total : (total - state.cursor);
   for (let scanned = 0; scanned < maxFirstPass && picked.length < wantCount; scanned += 1) {
     if (state.cursor >= total) break;
@@ -230,6 +234,14 @@ export function takeContinueBatchForClient(runtime, clientId, {
     if (matchesExclude(track, excludeSet)) continue;
     if (key) pickedKeys.add(key);
     picked.push(track);
+    if (state.loop) {
+      committedCursor = state.cursor;
+      if (state.shuffle) committedTracks = [...state.tracks];
+    }
+  }
+  if (state.loop) {
+    state.cursor = committedCursor;
+    if (state.shuffle && committedTracks) state.tracks = committedTracks;
   }
 
   // 第二轮：仅当循环续播开启且池内全部曲目均在排除名单中时，开启新一轮循环，

@@ -131,6 +131,8 @@ const LOSSLESS_QUALITIES = new Set(['viper_clear', 'viper_atmos', 'high', 'flac'
 const REMOTE_COMPACT_QUALITY = '128';
 let primingGesture = false;
 let manualQualitySelected = false;
+let currentQuality = 'flac';
+let qualitySwitchToken = 0;
 // 手机独立端提交点歌或收到定向推歌/播控/文字回复后置真并写入同标签页 sessionStorage，
 // 避免断线重连或后台标签页重载时早到的桌面 hello / /api/now 覆盖本机状态。
 let standaloneDirectStateReceived = readStandaloneDirectState();
@@ -175,8 +177,12 @@ function needsRemoteCompactAudio(track) {
   const id = String(track.kugouId || track.id || '').trim();
   if (!id) return false;
   const q = String(track.audioQuality || '').trim().toLowerCase();
-  if (LOSSLESS_QUALITIES.has(q)) return true;
-  return /\.flac(?:$|[?&%])/i.test(String(track.audioUrl || ''));
+  if (q) return LOSSLESS_QUALITIES.has(q);
+  const rawUrl = String(track.audioUrl || '').trim();
+  if (rawUrl) return /\.flac(?:$|[?&%])/i.test(rawUrl);
+  // 懒解析曲目（如续播池返回 audioUrl: null 且无初始 audioQuality）按当前目标音质一致判定，
+  // 避免远程手机首曲误拉无损 FLAC 及预取后 compact 状态翻转错失锁屏同步快路径。
+  return LOSSLESS_QUALITIES.has(String(currentQuality || 'flac').toLowerCase());
 }
 
 // 「在此设备播放」点击帧内必须完成的事：
@@ -315,6 +321,8 @@ let activeEndReportKey = '';
 let endFallbackTimer = null;
 let standaloneQueueGeneration = 0;
 let standaloneContinueInFlight = null;
+let standaloneEndPrefetch = null;
+let lastContinuePoolDefSig = '';
 function markActivated() { userActivated = true; }
 
 function currentAudioToken() {
@@ -504,9 +512,139 @@ function canStandaloneContinueAtEnd() {
   return Boolean(state.standaloneLoop && findLoopStartIndex(state.queue) >= 0);
 }
 
+function currentStandaloneEndKey() {
+  if (!state.standalone || state.isFollower || !state.queue.length) return '';
+  if (state.index < state.queue.length - 1) return '';
+  const cur = state.queue[state.index];
+  return `${standaloneQueueGeneration}:${state.index}:${state.queue.length}:${trackKey(cur)}`;
+}
+
+function clearStandaloneEndPrefetch() {
+  standaloneEndPrefetch = null;
+}
+
+function continuePoolDefSignature(pool) {
+  if (!pool) return 'null';
+  return [
+    pool.setAt || '',
+    pool.size ?? pool.tracks?.length ?? 0,
+    pool.loop ? '1' : '0',
+    pool.shuffle ? '1' : '0',
+    pool.name || '',
+  ].join('|');
+}
+
+function prefetchStandaloneLoopTarget() {
+  if (!state.standaloneLoop || state.queue.length <= 1) return;
+  const loopIdx = findLoopStartIndex(state.queue);
+  if (loopIdx < 0 || loopIdx === state.index) return;
+  const target = state.queue[loopIdx];
+  if (!target || target.isTts) return;
+  const compact = needsRemoteCompactAudio(target);
+  if (peekCachedTrackSrc(target, { compact }) === null && trackResolvableId(target)) {
+    resolveAudioSrc(target).catch(() => {});
+  }
+}
+
+// 手机独立端播放队尾最后一首期间提前预取下一批续播曲目及首曲直链（或确认空池后预热本地循环首曲），
+// 让 ended 触发时能在同一同步调用栈内直接换 src + audio.play()，保住锁屏后台音频会话且不闪报 paused。
+function prefetchStandaloneQueueEnd() {
+  const key = currentStandaloneEndKey();
+  if (!key) return;
+  if (!state.standaloneAutoContinue) {
+    prefetchStandaloneLoopTarget();
+    return;
+  }
+  if (standaloneEndPrefetch && standaloneEndPrefetch.key === key) {
+    if (standaloneEndPrefetch.status === 'empty') {
+      prefetchStandaloneLoopTarget();
+    } else if (standaloneEndPrefetch.status === 'ready' && standaloneEndPrefetch.tracks[0]) {
+      const first = standaloneEndPrefetch.tracks[0];
+      const compact = needsRemoteCompactAudio(first);
+      if (peekCachedTrackSrc(first, { compact }) === null && trackResolvableId(first)) {
+        resolveAudioSrc(first).catch(() => {});
+      }
+    }
+    return;
+  }
+
+  const startTrack = state.queue[state.index];
+  const entry = {
+    key,
+    status: 'loading',
+    tracks: [],
+    continuePool: undefined,
+    promise: null,
+  };
+  standaloneEndPrefetch = entry;
+
+  entry.promise = (async () => {
+    let data = null;
+    try {
+      const res = await fetch('/api/runtime/continue', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          clientId: getClientId(),
+          excludeIds: collectExcludeTrackIds(state.queue),
+          currentTrackId: trackResolvableId(startTrack) || trackKey(startTrack),
+        }),
+      });
+      if (res.ok) data = await res.json().catch(() => null);
+    } catch {
+      data = null;
+    }
+
+    if (standaloneEndPrefetch !== entry || currentStandaloneEndKey() !== key) return;
+    if (data && 'continuePool' in data) {
+      entry.continuePool = data.continuePool;
+      lastContinuePoolDefSig = continuePoolDefSignature(data.continuePool);
+      rememberQueueMeta({ continuePool: data.continuePool });
+      renderQueuePanel();
+    }
+    const incoming = data?.ok && data?.continued && Array.isArray(data.tracks)
+      ? data.tracks.filter(t => t && t.title)
+      : [];
+    if (incoming.length) {
+      entry.status = 'ready';
+      entry.tracks = incoming;
+      const first = incoming[0];
+      const compact = needsRemoteCompactAudio(first);
+      if (peekCachedTrackSrc(first, { compact }) === null && trackResolvableId(first)) {
+        await resolveAudioSrc(first).catch(() => null);
+      }
+      return;
+    }
+    entry.status = 'empty';
+    prefetchStandaloneLoopTarget();
+  })();
+}
+
+function applyStandaloneContinueBatch(incoming, { outcomeHint = 'switch' } = {}) {
+  const trimmed = trimStandaloneQueue(state.queue, 20);
+  const nextIndex = trimmed.queue.length;
+  state.queue = [...trimmed.queue, ...incoming];
+  state.offset += trimmed.removed;
+  clearStandaloneEndPrefetch();
+  renderQueuePanel();
+  return playIndex(nextIndex, { autoplay: true, restart: false, outcomeHint });
+}
+
+function playStandaloneLoopFallback({ reason = 'ended', outcomeHint = 'switch' } = {}) {
+  if (!state.standaloneLoop) return null;
+  const loopIdx = findLoopStartIndex(state.queue);
+  if (loopIdx < 0) return null;
+  // 单曲队列播放失败时不再对着同一首坏曲盲目自循环，交由错误提示止损。
+  if (reason === 'error' && loopIdx === state.index) return null;
+  clearStandaloneEndPrefetch();
+  return playIndex(loopIdx, { autoplay: true, restart: true, outcomeHint });
+}
+
 // 手机独立端队尾续播与兜底列表循环：
-// 1. 优先向服务端 /api/runtime/continue 按本机 clientId 隔离拉取下一批不重复曲目（不干扰电脑端全局 runtime）；
-// 2. 当后端续播池为空、耗尽、关闭或网络失败时，自动降级为前端本地列表循环（回到首支非 TTS 歌曲继续播放）。
+// 1. 若队尾预取已就绪（有续播批或已确认空池/关闭自动续播），在首个 await 之前同步发起 playIndex 命中锁屏快路径；
+// 2. 若预取仍在途或尚未发起，则等待预取/向 /api/runtime/continue 按本机 clientId 隔离拉取下一批不重复曲目；
+// 3. 当后端续播池为空、耗尽、关闭或网络失败时，自动降级为前端本地列表循环（回到首支非 TTS 歌曲继续播放）。
 async function continueStandaloneQueue({ reason = 'ended', outcomeHint = 'switch' } = {}) {
   if (!state.standalone || state.isFollower || !state.queue.length) return false;
   if (standaloneContinueInFlight) return standaloneContinueInFlight;
@@ -516,6 +654,7 @@ async function continueStandaloneQueue({ reason = 'ended', outcomeHint = 'switch
   const startQueueLen = state.queue.length;
   const startTrack = state.queue[startIndex];
   const startTrackKey = trackKey(startTrack);
+  const endKey = currentStandaloneEndKey();
 
   const task = (async () => {
     const queueStillMatches = () => (
@@ -527,53 +666,72 @@ async function continueStandaloneQueue({ reason = 'ended', outcomeHint = 'switch
       && trackKey(state.queue[state.index]) === startTrackKey
     );
 
-    if (state.standaloneAutoContinue) {
-      let data = null;
-      try {
-        const res = await fetch('/api/runtime/continue', {
-          method: 'POST',
-          credentials: 'same-origin',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            clientId: getClientId(),
-            excludeIds: collectExcludeTrackIds(state.queue),
-            currentTrackId: trackResolvableId(startTrack) || startTrackKey,
-          }),
-        });
-        if (res.ok) data = await res.json().catch(() => null);
-      } catch {
-        data = null;
-      }
+    const prefetched = endKey && standaloneEndPrefetch && standaloneEndPrefetch.key === endKey
+      ? standaloneEndPrefetch
+      : null;
 
-      if (!queueStillMatches()) return false;
-      if (data && 'continuePool' in data) {
-        rememberQueueMeta({ continuePool: data.continuePool });
-      }
-      if (data?.ok && data?.continued && Array.isArray(data.tracks) && data.tracks.length) {
-        const incoming = data.tracks.filter(t => t && t.title);
-        if (incoming.length) {
-          const trimmed = trimStandaloneQueue(state.queue, 20);
-          const nextIndex = trimmed.queue.length;
-          state.queue = [...trimmed.queue, ...incoming];
-          state.offset += trimmed.removed;
-          renderQueuePanel();
-          await playIndex(nextIndex, { autoplay: true, restart: false, outcomeHint });
+    // 同步快路径 A：队尾续播批次已预取就绪 → 零前置 await 直接追加并切歌起播。
+    if (state.standaloneAutoContinue && prefetched?.status === 'ready' && prefetched.tracks.length) {
+      const playPromise = applyStandaloneContinueBatch(prefetched.tracks, { outcomeHint });
+      await playPromise;
+      return true;
+    }
+
+    // 同步快路径 B：未开自动续播，或预取已确认续播池为空/耗尽 → 零前置 await 直接本地列表循环。
+    if (!state.standaloneAutoContinue || prefetched?.status === 'empty') {
+      const loopPromise = playStandaloneLoopFallback({ reason, outcomeHint });
+      if (!loopPromise) return false;
+      await loopPromise;
+      return true;
+    }
+
+    // 异步回退路径：等待在途预取或立即发起 /api/runtime/continue 拉取。
+    if (state.standaloneAutoContinue) {
+      if (prefetched?.status === 'loading' && prefetched.promise) {
+        await prefetched.promise;
+        if (!queueStillMatches()) return false;
+        if (standaloneEndPrefetch === prefetched && prefetched.status === 'ready' && prefetched.tracks.length) {
+          await applyStandaloneContinueBatch(prefetched.tracks, { outcomeHint });
           return true;
+        }
+      } else {
+        let data = null;
+        try {
+          const res = await fetch('/api/runtime/continue', {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              clientId: getClientId(),
+              excludeIds: collectExcludeTrackIds(state.queue),
+              currentTrackId: trackResolvableId(startTrack) || startTrackKey,
+            }),
+          });
+          if (res.ok) data = await res.json().catch(() => null);
+        } catch {
+          data = null;
+        }
+
+        if (!queueStillMatches()) return false;
+        if (data && 'continuePool' in data) {
+          lastContinuePoolDefSig = continuePoolDefSignature(data.continuePool);
+          rememberQueueMeta({ continuePool: data.continuePool });
+        }
+        if (data?.ok && data?.continued && Array.isArray(data.tracks) && data.tracks.length) {
+          const incoming = data.tracks.filter(t => t && t.title);
+          if (incoming.length) {
+            await applyStandaloneContinueBatch(incoming, { outcomeHint });
+            return true;
+          }
         }
       }
     }
 
     if (!queueStillMatches()) return false;
-    if (state.standaloneLoop) {
-      const loopIdx = findLoopStartIndex(state.queue);
-      if (loopIdx >= 0) {
-        // 单曲队列播放失败时不再对着同一首坏曲盲目自循环，交由错误提示止损。
-        if (reason === 'error' && loopIdx === state.index) return false;
-        await playIndex(loopIdx, { autoplay: true, restart: true, outcomeHint });
-        return true;
-      }
-    }
-    return false;
+    const loopPromise = playStandaloneLoopFallback({ reason, outcomeHint });
+    if (!loopPromise) return false;
+    await loopPromise;
+    return true;
   })();
 
   standaloneContinueInFlight = task;
@@ -1109,9 +1267,6 @@ function dismissBootOverlay() {
   if (bootOverlay) bootOverlay.classList.add('hidden');
 }
 
-let currentQuality = 'flac';
-let qualitySwitchToken = 0;
-
 // 歌单队列只带 hash，播到这首时才向服务端换直链（避免大歌单一上来解析几百条）。
 async function resolveTrackUrl(hash, quality = '', { provider = '', sync = true } = {}) {
   if (!hash) return null;
@@ -1215,20 +1370,16 @@ async function resolveAudioSrc(track, { forceRefresh = false } = {}) {
 
 function prefetchNextTrack() {
   if (!audio || state.isFollower) return;
-  let nextTrack = state.queue[state.index + 1] || null;
-  let effectiveIndex = state.index;
-  // 手机独立端播到最后一首且启用了兜底本地列表循环（且当前无已知续播池）时，提前预取循环回首曲直链，
-  // 保证息屏/后台切回第 1 首时同样命中零 await 同步快路径。
-  if (!nextTrack && state.standalone && state.standaloneLoop && !state.continuePoolActive && state.queue.length > 1) {
-    const loopIdx = findLoopStartIndex(state.queue);
-    if (loopIdx >= 0 && loopIdx !== state.index) {
-      nextTrack = state.queue[loopIdx] || null;
-      effectiveIndex = 0;
+  const nextTrack = state.queue[state.index + 1] || null;
+  if (!nextTrack) {
+    if (state.standalone && state.queue.length > 0) {
+      prefetchStandaloneQueueEnd();
     }
+    return;
   }
   const compact = needsRemoteCompactAudio(nextTrack);
   if (!shouldPrefetchNextTrack({
-    index: effectiveIndex,
+    index: state.index,
     queueLength: state.queue.length,
     isFollower: state.isFollower,
     nextTrack,
@@ -2001,8 +2152,15 @@ export function applyRuntime(runtime, { origin, targetClientId } = {}) {
     // 手机独立播放模式：始终同步续播池状态元数据以便队列面板展示；
     // 但只在本端空队列且未进入定向点歌会话时顺手借用一次初始歌单，之后完全不受电脑端广播打断。
     if ('continuePool' in runtime) {
+      const nextSig = continuePoolDefSignature(runtime.continuePool);
+      const changed = nextSig !== lastContinuePoolDefSig;
+      lastContinuePoolDefSig = nextSig;
       rememberQueueMeta({ continuePool: runtime.continuePool });
-      if (state.queue.length) renderQueuePanel();
+      if (changed) clearStandaloneEndPrefetch();
+      if (state.queue.length) {
+        renderQueuePanel();
+        if (changed && audio && !audio.paused && !audio.ended) prefetchNextTrack();
+      }
     }
     if (!state.queue.length && !isStandaloneDirectSession() && Array.isArray(runtime.queue) && runtime.queue.length) {
       if ('activeAgent' in runtime) activeAgent = runtime.activeAgent || null;
@@ -2112,9 +2270,11 @@ export function applyExternalQueue({ mode, tracks, say, reason, queuedAt: at, ag
     index: state.index,
   }, { mode, incoming: list.length });
   if (mode === 'append') {
+    clearStandaloneEndPrefetch();
     state.queue = [...state.queue, ...list];
   } else {
     standaloneQueueGeneration += 1;
+    clearStandaloneEndPrefetch();
     resetAutoFailureGuard({ clearRefreshed: true });
     invalidateInFlightPlayLoad();
     state.queue = list;
@@ -2200,7 +2360,9 @@ export function applyClientControl(evt = {}) {
     const next = parseToggleControlValue(evt.value, state.standaloneLoop);
     if (next != null) {
       state.standaloneLoop = next;
+      clearStandaloneEndPrefetch();
       renderQueuePanel();
+      if (state.standalone && audio && !audio.paused && !audio.ended) prefetchNextTrack();
     }
     return;
   }
@@ -2208,7 +2370,9 @@ export function applyClientControl(evt = {}) {
     const next = parseToggleControlValue(evt.value, state.standaloneAutoContinue);
     if (next != null) {
       state.standaloneAutoContinue = next;
+      clearStandaloneEndPrefetch();
       renderQueuePanel();
+      if (state.standalone && audio && !audio.paused && !audio.ended) prefetchNextTrack();
     }
   }
 }
@@ -2553,6 +2717,7 @@ export function initPlayer() {
     const queue = Array.isArray(e.detail) ? e.detail : [];
     if (!queue.length) return;
     standaloneQueueGeneration += 1;
+    clearStandaloneEndPrefetch();
     resetAutoFailureGuard({ clearRefreshed: true });
     invalidateInFlightPlayLoad();
     state.queue = queue;
@@ -2603,6 +2768,7 @@ async function bootCurrent({ silent = false, keepOverlay = false } = {}) {
     activeAgent = data.activeAgent || null;
     if (data.scene) paintScene(data.scene);
     paintHostChrome();
+    if ('continuePool' in data) lastContinuePoolDefSig = continuePoolDefSignature(data.continuePool);
     rememberQueueMeta(data);
     if (Number.isFinite(data.volume)) applyHeardVolume(data.volume);
     else ensurePlaybackVolume();
