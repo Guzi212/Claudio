@@ -282,7 +282,9 @@ function connectWs() {
       if (evt.type === 'external-queue') applyExternalQueue(evt);
       if (evt.type === 'client-control') applyClientControl(evt);
       if (evt.type === 'host-reply') applyHostReply(evt);
-      if (evt.type === 'continue-pool') applyRuntime({ continuePool: evt.continuePool });
+      if (evt.type === 'continue-pool') {
+        applyRuntime({ continuePool: evt.continuePool }, { targetClientId: evt.targetClientId });
+      }
       if (evt.type === 'settings-updated') {
         loadInitialTheme();
         window.dispatchEvent(new CustomEvent('claudio:settings-updated', { detail: evt.applied || [] }));

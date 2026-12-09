@@ -1,7 +1,14 @@
 import { dbApi as defaultDb } from '../db.js';
 import { fetchUserPlaylistTracks as defaultFetchTracks } from '../services/kugou.js';
 import { resolveTrack as defaultResolveTrack } from '../services/music.js';
-import { continuePoolView, saveContinuePool, shuffleTracks } from '../continue-pool.js';
+import {
+  continuePoolView,
+  continuePoolViewForClient,
+  saveContinuePool,
+  setClientContinuePool,
+  shuffleTracks,
+} from '../continue-pool.js';
+import { normalizeClientDelivery } from '../client-inbox.js';
 
 const clip = (value, max) => Array.from(String(value ?? '').trim()).slice(0, max).join('');
 
@@ -23,13 +30,24 @@ export function mountContinuePoolRoutes(app, deps = {}) {
   const resolveTrack = deps.resolveTrack || defaultResolveTrack;
   const fetchTracks = deps.fetchUserPlaylistTracks || defaultFetchTracks;
   const broadcast = deps.broadcast || (() => {});
+  const sendToClient = typeof deps.sendToClient === 'function' ? deps.sendToClient : () => 0;
 
-  app.get('/api/continue-pool', (_req, res) => {
+  app.get('/api/continue-pool', (req, res) => {
+    const targetClientId = clip(req.query?.targetClientId, 80);
+    if (targetClientId) {
+      res.json({
+        ok: true,
+        targetClientId,
+        continuePool: continuePoolViewForClient(getRuntime(), targetClientId, { tracks: true }),
+      });
+      return;
+    }
     res.json({ ok: true, continuePool: continuePoolView(getRuntime(), { tracks: true }) });
   });
 
   const set = async (req, res) => {
     const body = req.body || {};
+    const targetClientId = clip(body.targetClientId, 80);
     const fail = error => res.status(400).json({ ok: false, error });
     if ((body.tracks != null) === (body.playlist != null)) return fail('tracks 和 playlist 必须且只能提供一种');
     if (body.shuffle != null && typeof body.shuffle !== 'boolean') return fail('shuffle 必须是布尔值');
@@ -79,6 +97,26 @@ export function mountContinuePoolRoutes(app, deps = {}) {
       };
       const matched = tracks.map(({ title, artist, kugouId }) => ({ title, artist, kugouId }));
       if (pool.shuffle) shuffleTracks(pool.tracks, deps.random);
+      if (targetClientId) {
+        setClientContinuePool(getRuntime(), targetClientId, pool);
+        const view = continuePoolViewForClient(getRuntime(), targetClientId);
+        const delivery = normalizeClientDelivery(sendToClient(targetClientId, {
+          type: 'continue-pool',
+          targetClientId,
+          continuePool: view,
+        }));
+        res.json({
+          ok: true,
+          targetClientId,
+          continuePool: view,
+          matched,
+          failed,
+          delivered: delivery.delivered,
+          queued: delivery.queued,
+          pending: delivery.pending,
+        });
+        return;
+      }
       saveContinuePool(db, pool);
       getRuntime().continuePool = pool;
       broadcast({ type: 'continue-pool', continuePool: continuePoolView(getRuntime()) });
@@ -89,7 +127,14 @@ export function mountContinuePoolRoutes(app, deps = {}) {
   };
   app.put('/api/continue-pool', set);
   app.post('/api/continue-pool', set);
-  app.delete('/api/continue-pool', (_req, res) => {
+  app.delete('/api/continue-pool', (req, res) => {
+    const targetClientId = clip(req.query?.targetClientId ?? req.body?.targetClientId, 80);
+    if (targetClientId) {
+      setClientContinuePool(getRuntime(), targetClientId, null);
+      sendToClient(targetClientId, { type: 'continue-pool', targetClientId, continuePool: null });
+      res.json({ ok: true, targetClientId, continuePool: null });
+      return;
+    }
     saveContinuePool(db, null);
     getRuntime().continuePool = null;
     broadcast({ type: 'continue-pool', continuePool: null });

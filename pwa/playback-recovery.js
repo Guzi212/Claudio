@@ -61,12 +61,62 @@ export function shouldSkipEndedPauseSync({ audioEnded = false, index = 0, queueL
   return Boolean(audioEnded && queueLength > 0 && index >= 0 && index < queueLength - 1);
 }
 
+// 手机独立端队列循环起点：跳过主持人 TTS 串场，回到第一首真实歌曲；若队列里全是 TTS 或为空则返回 -1。
+export function findLoopStartIndex(queue) {
+  if (!Array.isArray(queue) || !queue.length) return -1;
+  for (let i = 0; i < queue.length; i += 1) {
+    const track = queue[i];
+    if (track && !track.isTts) return i;
+  }
+  return -1;
+}
+
+// 手机独立端续播前裁剪过旧已播历史，避免长时间连续播放导致本地内存队列无限增长。
+export function trimStandaloneQueue(queue, keep = 20) {
+  const list = Array.isArray(queue) ? queue : [];
+  const limit = Number.isInteger(keep) && keep >= 0 ? keep : 20;
+  const removed = Math.max(0, list.length - limit);
+  return {
+    queue: removed > 0 ? list.slice(removed) : [...list],
+    removed,
+  };
+}
+
+// 收集当前独立队列中已存在曲目的去重标识，传给服务端 /api/runtime/continue 避免重复拉取。
+export function collectExcludeTrackIds(queue, max = 200) {
+  if (!Array.isArray(queue) || !queue.length) return [];
+  const limit = Number.isInteger(max) && max > 0 ? max : 200;
+  const seen = new Set();
+  const ids = [];
+  for (let i = queue.length - 1; i >= 0 && ids.length < limit; i -= 1) {
+    const track = queue[i];
+    if (!track || track.isTts) continue;
+    const rawId = resolvableId(track);
+    const key = rawId || defaultTrackKey(track);
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    ids.push(key);
+  }
+  return ids.reverse();
+}
+
+// 解析 loop / auto-continue 开关控制值（支持布尔、on/off、toggle 或缺省反转）。
+export function parseToggleControlValue(value, current = true) {
+  if (value == null || value === '' || value === 'toggle') return !Boolean(current);
+  if (typeof value === 'boolean') return value;
+  const s = String(value).trim().toLowerCase();
+  if (s === 'toggle') return !Boolean(current);
+  if (s === '1' || s === 'true' || s === 'on' || s === 'yes') return true;
+  if (s === '0' || s === 'false' || s === 'off' || s === 'no') return false;
+  return null;
+}
+
 // 单曲加载/取链失败时的恢复策略：
 // 1. 尚有可解析 ID 且本轮未刷新过 → 先强刷一次直链（解决暂停过久/跨天直链过期）；
 // 2. 非自动播放（例如暂停态预加载触发 error）→ 禁止自动切歌或续播，保持暂停并提示；
 // 3. 连续自动失败达到上限 → 熔断止损，避免断网或上游故障时无限循环；
 // 4. 非队尾 → 跳下一首；
-// 5. 队尾且续播池启用（非手机独立模式）→ 上报队尾结束触发续播；否则停下提示。
+// 5. 队尾且续播启用（桌面续播池启用，或手机独立端启用了自动续播/列表循环）→ 触发队尾续播；否则停下提示。
 export function planTrackFailure({
   index = 0,
   queueLength = 0,
@@ -74,6 +124,7 @@ export function planTrackFailure({
   alreadyRefreshed = false,
   continuePoolActive = false,
   standalone = false,
+  standaloneContinueEnabled = false,
   autoplay = true,
   consecutiveFailures = 0,
 } = {}) {
@@ -93,7 +144,7 @@ export function planTrackFailure({
   if (queueLength > 0 && index < queueLength - 1) {
     return { action: 'next', nextFailures };
   }
-  if (queueLength > 0 && !standalone && continuePoolActive) {
+  if (queueLength > 0 && ((!standalone && continuePoolActive) || (standalone && standaloneContinueEnabled))) {
     return { action: 'continue-end', nextFailures };
   }
   return { action: 'stop', nextFailures };

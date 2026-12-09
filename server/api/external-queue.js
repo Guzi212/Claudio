@@ -105,6 +105,14 @@ export function mountExternalQueueRoutes(app, deps = {}) {
       res.status(400).json({ ok: false, error: "playlistMode 只能是 append 或 rewrite" });
       return;
     }
+    if (body.autoContinue != null && typeof body.autoContinue !== 'boolean') {
+      res.status(400).json({ ok: false, error: 'autoContinue 必须是布尔值' });
+      return;
+    }
+    if (body.loop != null && typeof body.loop !== 'boolean') {
+      res.status(400).json({ ok: false, error: 'loop 必须是布尔值' });
+      return;
+    }
     if (!Array.isArray(body.tracks) || body.tracks.length === 0) {
       res.status(400).json({ ok: false, error: 'tracks 必须是非空数组' });
       return;
@@ -237,6 +245,8 @@ export function mountExternalQueueRoutes(app, deps = {}) {
           source: requestSource,
           agentId,
           agentName,
+          ...(typeof body.autoContinue === 'boolean' ? { autoContinue: body.autoContinue } : {}),
+          ...(typeof body.loop === 'boolean' ? { loop: body.loop } : {}),
         }));
         delivered = delivery.delivered;
         queueResult = {
@@ -247,6 +257,8 @@ export function mountExternalQueueRoutes(app, deps = {}) {
           delivered: delivery.delivered,
           queued: delivery.queued,
           pending: delivery.pending,
+          ...(typeof body.autoContinue === 'boolean' ? { autoContinue: body.autoContinue } : {}),
+          ...(typeof body.loop === 'boolean' ? { loop: body.loop } : {}),
         };
       } else {
         const runtime = getRuntime();

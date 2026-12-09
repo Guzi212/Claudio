@@ -397,7 +397,7 @@ export function createApp(options = {}) {
   mountPlaylistRoutes(app, { runtime, broadcast });
   mountExternalQueueRoutes(app, { runtime, broadcast, sendToClient, db, ...externalQueueDeps });
   mountHostAskRoutes(app, { broadcast, sendToClient, ...(options.hostAsk || {}) });
-  mountContinuePoolRoutes(app, { runtime, broadcast, db, ...continuePoolDeps });
+  mountContinuePoolRoutes(app, { runtime, broadcast, sendToClient, db, ...continuePoolDeps });
   mountKugouImportApiRoute(app, { rootDir });
   mountUnmatchedRoute(app, { db });
   mountMemoryRoutes(app, { runtime, broadcast, db, rootDir });

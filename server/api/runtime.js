@@ -1,7 +1,7 @@
 import { playbackStatus, queueFinished } from '../playback-control.js';
 import { applyRuntimePlayback, reportedQueueIndex } from '../queue-source.js';
 import { stateBroadcast } from '../runtime-events.js';
-import { activeContinueBoundary, continueFromPool } from '../continue-pool.js';
+import { activeContinueBoundary, continueFromPool, takeContinueBatchForClient } from '../continue-pool.js';
 
 export function mountRuntimeRoutes(app, { runtime, broadcast, db, statusOptions = () => ({}), canReportState = () => true }) {
   for (const path of ['/api/status', '/api/now']) {
@@ -31,6 +31,39 @@ export function mountRuntimeRoutes(app, { runtime, broadcast, db, statusOptions 
       if (edge && ended === false && paused === false && index === runtime.index) edge.awaitingPlayback = false;
     }
     finish(req, res, Boolean(stale));
+  });
+
+  // 手机独立端隔离续播接口：按 clientId 从专属续播池或全局续播池只读副本拉取下一批不重复曲目，
+  // 严禁改写电脑端全局 runtime 队列、播放进度或全局续播池游标。
+  app.post('/api/runtime/continue', (req, res) => {
+    const body = req.body || {};
+    const clientId = typeof body.clientId === 'string' ? body.clientId.trim().slice(0, 80) : '';
+    if (!clientId) {
+      res.status(400).json({ ok: false, error: 'clientId 不能为空' });
+      return;
+    }
+    if (body.excludeIds != null && !Array.isArray(body.excludeIds)) {
+      res.status(400).json({ ok: false, error: 'excludeIds 必须是数组' });
+      return;
+    }
+    if (body.batchSize != null && (!Number.isInteger(body.batchSize) || body.batchSize < 1 || body.batchSize > 50)) {
+      res.status(400).json({ ok: false, error: 'batchSize 必须是 1 到 50 的整数' });
+      return;
+    }
+    const currentTrackId = typeof body.currentTrackId === 'string' ? body.currentTrackId.trim().slice(0, 200) : '';
+    const result = takeContinueBatchForClient(runtime, clientId, {
+      excludeIds: body.excludeIds || [],
+      currentTrackId,
+      batchSize: body.batchSize,
+    });
+    res.json({
+      ok: true,
+      clientId,
+      continued: result.continued,
+      tracks: result.tracks,
+      ...(result.reason ? { reason: result.reason } : {}),
+      continuePool: result.continuePool,
+    });
   });
 
   app.post('/api/runtime/advance', (req, res) => {
