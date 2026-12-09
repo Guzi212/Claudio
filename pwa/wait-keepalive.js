@@ -148,13 +148,18 @@ export function createWaitKeepalive({
     const audio = getAudio();
     if (!audio) return wasActive;
 
+    const curSrc = audio.getAttribute?.('src') || audio.src || '';
+    const hasKeepaliveFlag = audio.dataset?.keepalive === 'true';
+    const isPlaceholder = isPlaceholderAudioSrc(curSrc);
+    const isKeepalive = wasActive || hasKeepaliveFlag || isPlaceholder;
+    if (!isKeepalive) return false;
+
     audio.loop = false;
     if (audio.dataset) delete audio.dataset.keepalive;
 
-    if (pause) {
+    if (pause && (hasKeepaliveFlag || isPlaceholder)) {
       try { if (!audio.paused) audio.pause?.(); } catch { /* ignore */ }
-      const curSrc = audio.getAttribute?.('src') || audio.src || '';
-      if (isPlaceholderAudioSrc(curSrc)) {
+      if (isPlaceholder) {
         try {
           audio.removeAttribute?.('src');
           audio.load?.();

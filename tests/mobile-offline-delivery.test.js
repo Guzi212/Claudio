@@ -545,6 +545,33 @@ describe('手机端 PWA 静音保活、Media Session 隔离与 sessionStorage cl
     expect(audio.pause).toHaveBeenCalledTimes(1); // 交棒不额外调用 pause
   });
 
+  it('waitKeepalive 未激活且真实曲目正在播放时，stop({ pause: true }) 不得误停真实音频或改写 loop', () => {
+    const audio = {
+      src: '/api/proxy?u=https%3A%2F%2Fcdn.kugou.com%2Freal.mp3',
+      loop: true,
+      muted: false,
+      paused: false,
+      ended: false,
+      dataset: {},
+      getAttribute(name) { return name === 'src' ? this.src : null; },
+      removeAttribute: vi.fn(),
+      load: vi.fn(),
+      play: vi.fn(() => Promise.resolve()),
+      pause: vi.fn(() => { audio.paused = true; }),
+    };
+
+    const ka = createWaitKeepalive({
+      getAudio: () => audio,
+      canActivate: () => false,
+    });
+    expect(ka.stop({ pause: true })).toBe(false);
+    expect(audio.pause).not.toHaveBeenCalled();
+    expect(audio.paused).toBe(false);
+    expect(audio.loop).toBe(true);
+    expect(audio.src).toBe('/api/proxy?u=https%3A%2F%2Fcdn.kugou.com%2Freal.mp3');
+    expect(audio.removeAttribute).not.toHaveBeenCalled();
+  });
+
   it('Media Session 忽略 data-keepalive="true" 的静音保活音频，不霸占锁屏播放态', () => {
     const listeners = {};
     const doc = {
@@ -621,16 +648,512 @@ describe('手机端 PWA 静音保活、Media Session 隔离与 sessionStorage cl
     const appSrc = fs.readFileSync('./pwa/app.js', 'utf8');
     expect(playerSrc).toContain('waitKeepalive.start()');
     expect(playerSrc).toContain('waitKeepalive.stop({ pause: false })');
-    expect(playerSrc).toContain('standaloneDirectStateReceived');
+    expect(playerSrc).toContain('isStandaloneDirectSession');
     // bootCurrent 在 await r.json() 之后再次检查，避免桌面 /api/now 覆盖重连补发的手机队列
     const bootIdx = playerSrc.indexOf('async function bootCurrent(');
     const bootBody = playerSrc.slice(bootIdx);
     const jsonIdx = bootBody.indexOf('await r.json()');
-    const guardAfterJson = bootBody.indexOf('standaloneDirectStateReceived', jsonIdx);
+    const guardAfterJson = bootBody.indexOf('isStandaloneDirectSession', jsonIdx);
     expect(jsonIdx).toBeGreaterThan(-1);
     expect(guardAfterJson).toBeGreaterThan(jsonIdx);
     // app.js 切回前台时对半开连接发 ping 探活
     expect(appSrc).toContain("type: 'ping'");
     expect(appSrc).toContain("evt.type === 'pong'");
+  });
+});
+
+function createDeferred() {
+  let resolve;
+  let reject;
+  const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+  return { promise, resolve, reject };
+}
+
+function makeFakeClassList(initial = []) {
+  const set = new Set(initial);
+  return {
+    add: (...names) => names.forEach(n => set.add(n)),
+    remove: (...names) => names.forEach(n => set.delete(n)),
+    toggle: (name, force) => {
+      if (force === undefined) {
+        if (set.has(name)) { set.delete(name); return false; }
+        set.add(name);
+        return true;
+      }
+      if (force) set.add(name);
+      else set.delete(name);
+      return Boolean(force);
+    },
+    contains: name => set.has(name),
+  };
+}
+
+function makeFakeElement(tag = 'DIV', id = '') {
+  const listeners = new Map();
+  const attrs = new Map();
+  const el = {
+    tagName: tag.toUpperCase(),
+    id,
+    hidden: false,
+    disabled: false,
+    textContent: '',
+    value: '',
+    innerHTML: '',
+    dataset: {},
+    classList: makeFakeClassList(),
+    style: { setProperty: vi.fn() },
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, []);
+      listeners.get(type).push(fn);
+    },
+    removeEventListener(type, fn) {
+      const list = listeners.get(type);
+      if (!list) return;
+      const idx = list.indexOf(fn);
+      if (idx >= 0) list.splice(idx, 1);
+    },
+    dispatchEvent(event) {
+      const list = [...(listeners.get(event.type) || [])];
+      for (const fn of list) fn(event);
+      return true;
+    },
+    setAttribute(k, v) { attrs.set(k, String(v)); },
+    getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+    removeAttribute(k) { attrs.delete(k); },
+    querySelectorAll: () => [],
+    closest: () => null,
+    append: () => {},
+  };
+  return el;
+}
+
+function makeFakeAudio() {
+  const el = makeFakeElement('AUDIO', 'audio');
+  let _src = '';
+  el.loop = false;
+  el.muted = false;
+  el.volume = 0.3;
+  el.paused = true;
+  el.ended = false;
+  el.currentTime = 0;
+  el.duration = 200;
+  el.readyState = 4;
+  Object.defineProperty(el, 'src', {
+    get: () => _src,
+    set: v => {
+      _src = v ? String(v) : '';
+      if (_src) el.setAttribute('src', _src);
+      else el.removeAttribute('src');
+    },
+  });
+  const origRemoveAttr = el.removeAttribute.bind(el);
+  el.removeAttribute = k => {
+    if (k === 'src') _src = '';
+    origRemoveAttr(k);
+  };
+  el.load = vi.fn();
+  el.play = vi.fn(() => {
+    el.paused = false;
+    el.dispatchEvent({ type: 'play', target: el });
+    return Promise.resolve();
+  });
+  el.pause = vi.fn(() => {
+    el.paused = true;
+    el.dispatchEvent({ type: 'pause', target: el });
+  });
+  return el;
+}
+
+async function mountPlayerHarness({
+  standalone = true,
+  remoteHost = 'radio.example.test',
+  sessionStore = new Map(),
+  fetchHandler = null,
+} = {}) {
+  const saved = {
+    window: globalThis.window,
+    document: globalThis.document,
+    location: globalThis.location,
+    fetch: globalThis.fetch,
+    sessionStorage: globalThis.sessionStorage,
+    localStorage: globalThis.localStorage,
+    Element: globalThis.Element,
+    clientId: globalThis.__claudioClientId,
+  };
+
+  delete globalThis.__claudioClientId;
+  const audio = makeFakeAudio();
+  const elements = new Map([
+    ['audio', audio],
+    ['now-playing', makeFakeElement('DIV', 'now-playing')],
+    ['np-title', makeFakeElement('DIV', 'np-title')],
+    ['np-artist', makeFakeElement('DIV', 'np-artist')],
+    ['queue-list', makeFakeElement('UL', 'queue-list')],
+    ['host-ask-form', makeFakeElement('FORM', 'host-ask-form')],
+    ['host-ask-input', makeFakeElement('INPUT', 'host-ask-input')],
+    ['host-ask-btn', makeFakeElement('BUTTON', 'host-ask-btn')],
+    ['host-line', makeFakeElement('P', 'host-line')],
+    ['console-dialog-text', makeFakeElement('DIV', 'console-dialog-text')],
+    ['boot-overlay', makeFakeElement('DIV', 'boot-overlay')],
+    ['boot-btn', makeFakeElement('BUTTON', 'boot-btn')],
+  ]);
+
+  const winListeners = new Map();
+  const docListeners = new Map();
+  const loc = {
+    protocol: 'https:',
+    hostname: remoteHost,
+    host: remoteHost,
+    origin: `https://${remoteHost}`,
+    href: `https://${remoteHost}/`,
+    search: standalone ? '?mode=standalone' : '?mode=remote',
+  };
+  const fakeWindow = {
+    location: loc,
+    navigator: {
+      userAgent: standalone
+        ? 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) Mobile/15E148'
+        : 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/130.0.0.0',
+    },
+    innerWidth: standalone ? 390 : 1440,
+    matchMedia: () => ({ matches: false }),
+    addEventListener(type, fn) {
+      if (!winListeners.has(type)) winListeners.set(type, []);
+      winListeners.get(type).push(fn);
+    },
+    dispatchEvent(event) {
+      for (const fn of [...(winListeners.get(event.type) || [])]) fn(event);
+      return true;
+    },
+  };
+  const fakeDocument = {
+    visibilityState: 'visible',
+    documentElement: { dataset: {} },
+    body: { classList: makeFakeClassList() },
+    getElementById: id => elements.get(id) || null,
+    querySelector: sel => (sel.startsWith('#') ? elements.get(sel.slice(1)) || null : null),
+    querySelectorAll: () => [],
+    addEventListener(type, fn) {
+      if (!docListeners.has(type)) docListeners.set(type, []);
+      docListeners.get(type).push(fn);
+    },
+  };
+  const storageObj = store => ({
+    getItem: k => (store.has(k) ? store.get(k) : null),
+    setItem: (k, v) => store.set(k, String(v)),
+    removeItem: k => store.delete(k),
+  });
+  const localStore = new Map();
+  const defaultFetch = vi.fn(async url => {
+    if (fetchHandler) {
+      const custom = await fetchHandler(url);
+      if (custom !== undefined) return custom;
+    }
+    if (String(url).startsWith('/api/now')) {
+      return { ok: true, status: 200, json: async () => ({ queue: [], index: 0, paused: true }) };
+    }
+    if (String(url).startsWith('/api/settings')) {
+      return { ok: true, status: 200, json: async () => ({}) };
+    }
+    if (String(url).startsWith('/api/memory/brief')) {
+      return { ok: true, status: 200, json: async () => ({}) };
+    }
+    return { ok: true, status: 200, json: async () => ({ ok: true }) };
+  });
+
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: fakeWindow });
+  Object.defineProperty(globalThis, 'document', { configurable: true, value: fakeDocument });
+  Object.defineProperty(globalThis, 'location', { configurable: true, value: loc });
+  Object.defineProperty(globalThis, 'fetch', { configurable: true, value: defaultFetch });
+  Object.defineProperty(globalThis, 'sessionStorage', { configurable: true, value: storageObj(sessionStore) });
+  Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: storageObj(localStore) });
+  Object.defineProperty(globalThis, 'Element', { configurable: true, value: { prototype: {} } });
+
+  vi.resetModules();
+  const clientMod = await import('../pwa/client-id.js');
+  const playerMod = await import('../pwa/views/player.js');
+  playerMod.initPlayer();
+  await Promise.resolve();
+
+  function cleanup() {
+    const restore = (key, val) => {
+      if (val === undefined) delete globalThis[key];
+      else Object.defineProperty(globalThis, key, { configurable: true, value: val });
+    };
+    restore('window', saved.window);
+    restore('document', saved.document);
+    restore('location', saved.location);
+    restore('fetch', saved.fetch);
+    restore('sessionStorage', saved.sessionStorage);
+    restore('localStorage', saved.localStorage);
+    restore('Element', saved.Element);
+    if (saved.clientId === undefined) delete globalThis.__claudioClientId;
+    else globalThis.__claudioClientId = saved.clientId;
+  }
+
+  return {
+    audio,
+    elements,
+    fetchMock: defaultFetch,
+    clientId: clientMod.getClientId(),
+    player: playerMod,
+    sessionStore,
+    cleanup,
+  };
+}
+
+describe('player.js 播放状态机与手机重连回归测试', () => {
+  const cleanups = [];
+  afterEach(() => {
+    while (cleanups.length) {
+      try { cleanups.pop()(); } catch { /* ignore */ }
+    }
+  });
+
+  it('在播真实曲目收到 mode=append 追加推歌或纯文字 host-reply 时，不中断当前播放', async () => {
+    const h = await mountPlayerHarness({ standalone: true });
+    cleanups.push(h.cleanup);
+
+    // 首曲命中 128k 缓存直链，立即起播
+    h.player.applyExternalQueue({
+      targetClientId: h.clientId,
+      mode: 'replace',
+      say: '先听晴天',
+      tracks: [{
+        title: '晴天',
+        artist: '周杰伦',
+        kugouId: 'h-qingtian',
+        audioUrl: '/api/proxy?u=qingtian.mp3',
+        audioQuality: '128',
+      }],
+    });
+    await Promise.resolve();
+    expect(h.audio.paused).toBe(false);
+    expect(h.audio.src).toBe('/api/proxy?u=qingtian.mp3');
+    h.audio.pause.mockClear();
+
+    // 追加推歌（mode: 'append'）：不应暂停在播歌曲
+    h.player.applyExternalQueue({
+      targetClientId: h.clientId,
+      mode: 'append',
+      tracks: [{
+        title: '七里香',
+        artist: '周杰伦',
+        kugouId: 'h-qilixiang',
+        audioUrl: '/api/proxy?u=qilixiang.mp3',
+        audioQuality: '128',
+      }],
+    });
+    expect(h.audio.pause).not.toHaveBeenCalled();
+    expect(h.audio.paused).toBe(false);
+    expect(h.audio.src).toBe('/api/proxy?u=qingtian.mp3');
+
+    // 纯文字 host-reply：更新文案但不暂停在播歌曲
+    h.player.applyHostReply({ targetClientId: h.clientId, text: '帮你把七里香加到队尾啦' });
+    expect(h.audio.pause).not.toHaveBeenCalled();
+    expect(h.audio.paused).toBe(false);
+    expect(h.elements.get('host-line').textContent).toBe('帮你把七里香加到队尾啦');
+  });
+
+  it('[external-queue, host-reply] 连续到达：缓存快路径不误停新歌，异步取链在途不掐断保活且完成后无缝起播', async () => {
+    const trackResolve = createDeferred();
+    const h = await mountPlayerHarness({
+      standalone: true,
+      fetchHandler: async url => {
+        if (String(url).startsWith('/api/host/ask')) {
+          return { ok: true, status: 202, json: async () => ({ ok: true, accepted: true }) };
+        }
+        if (String(url).startsWith('/api/music/track-url')) {
+          return trackResolve.promise;
+        }
+        return undefined;
+      },
+    });
+    cleanups.push(h.cleanup);
+
+    // 1. 模拟用户在空闲手机端提交点歌 → 启动静音保活
+    h.elements.get('host-ask-input').value = '来点深夜爵士';
+    h.elements.get('host-ask-form').dispatchEvent({ type: 'submit', preventDefault: () => {} });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(h.audio.dataset.keepalive).toBe('true');
+    expect(h.audio.paused).toBe(false);
+
+    // 2. [external-queue(无损，需异步换 128k), host-reply] 连续到达
+    h.player.applyExternalQueue({
+      targetClientId: h.clientId,
+      mode: 'replace',
+      say: '挑好了深夜爵士',
+      tracks: [{
+        title: '夜曲',
+        artist: '周杰伦',
+        kugouId: 'h-yequ',
+        audioUrl: '/api/proxy?u=yequ.flac',
+        audioQuality: 'flac',
+      }],
+    });
+    h.player.applyHostReply({ targetClientId: h.clientId, text: '正在为你加载夜曲' });
+
+    // 异步取链尚未返回时，host-reply 不得提前 pause/清空保活音频
+    expect(h.audio.dataset.keepalive).toBe('true');
+    expect(h.audio.paused).toBe(false);
+    expect(h.elements.get('host-line').textContent).toBe('正在为你加载夜曲');
+
+    // 3. 128k 直链返回后无缝交棒起播真实曲目
+    trackResolve.resolve({
+      ok: true,
+      status: 200,
+      json: async () => ({ url: '/api/proxy?u=yequ-128.mp3', audioQuality: '128' }),
+    });
+    await new Promise(r => setTimeout(r, 20));
+    expect(h.audio.dataset.keepalive).toBeUndefined();
+    expect(h.audio.src).toBe('/api/proxy?u=yequ-128.mp3');
+    expect(h.audio.paused).toBe(false);
+
+    // 4. 缓存快路径起播新歌后再紧跟 host-reply，同样不得误停
+    h.audio.pause.mockClear();
+    h.player.applyExternalQueue({
+      targetClientId: h.clientId,
+      mode: 'replace',
+      tracks: [{
+        title: '稻香',
+        artist: '周杰伦',
+        kugouId: 'h-daoxiang',
+        audioUrl: '/api/proxy?u=daoxiang-128.mp3',
+        audioQuality: '128',
+      }],
+    });
+    h.player.applyHostReply({ targetClientId: h.clientId, text: '已切到稻香' });
+    await Promise.resolve();
+    expect(h.audio.pause).not.toHaveBeenCalled();
+    expect(h.audio.src).toBe('/api/proxy?u=daoxiang-128.mp3');
+    expect(h.audio.paused).toBe(false);
+  });
+
+  it('首轮 replace 第 0 首异步取链未决期间收到第二轮 replace，不被 claimPlayLoad(0,0) 死锁，第二轮正常起播', async () => {
+    const firstResolve = createDeferred();
+    const secondResolve = createDeferred();
+    const h = await mountPlayerHarness({
+      standalone: true,
+      fetchHandler: async url => {
+        if (String(url).includes('hash=h-first')) return firstResolve.promise;
+        if (String(url).includes('hash=h-second')) return secondResolve.promise;
+        return undefined;
+      },
+    });
+    cleanups.push(h.cleanup);
+
+    h.player.applyExternalQueue({
+      targetClientId: h.clientId,
+      mode: 'replace',
+      tracks: [{ title: '旧歌A', artist: 'A', kugouId: 'h-first', audioUrl: '/api/proxy?u=a.flac', audioQuality: 'flac' }],
+    });
+    // 第一轮还在 await resolveAudioSrc，第二轮 replace 立即到达
+    h.player.applyExternalQueue({
+      targetClientId: h.clientId,
+      mode: 'replace',
+      tracks: [{ title: '新歌B', artist: 'B', kugouId: 'h-second', audioUrl: '/api/proxy?u=b.flac', audioQuality: 'flac' }],
+    });
+
+    secondResolve.resolve({
+      ok: true,
+      status: 200,
+      json: async () => ({ url: '/api/proxy?u=b-128.mp3', audioQuality: '128' }),
+    });
+    await new Promise(r => setTimeout(r, 20));
+    expect(h.elements.get('np-title').textContent).toBe('新歌B');
+    expect(h.audio.src).toBe('/api/proxy?u=b-128.mp3');
+    expect(h.audio.paused).toBe(false);
+
+    // 迟到的第一轮直链绝不能覆盖第二轮曲目
+    firstResolve.resolve({
+      ok: true,
+      status: 200,
+      json: async () => ({ url: '/api/proxy?u=a-128.mp3', audioQuality: '128' }),
+    });
+    await new Promise(r => setTimeout(r, 20));
+    expect(h.audio.src).toBe('/api/proxy?u=b-128.mp3');
+    expect(h.elements.get('np-title').textContent).toBe('新歌B');
+  });
+
+  it('手机独立端点歌后模拟后台标签页重载（保留 sessionStorage）：先到桌面 hello / /api/now 不污染本机，随后补发的手机歌单正常起播', async () => {
+    const sharedSession = new Map();
+    const h1 = await mountPlayerHarness({
+      standalone: true,
+      sessionStore: sharedSession,
+      fetchHandler: async url => {
+        if (String(url).startsWith('/api/host/ask')) {
+          return { ok: true, status: 202, json: async () => ({ ok: true, accepted: true }) };
+        }
+        return undefined;
+      },
+    });
+    cleanups.push(h1.cleanup);
+    const mobileId = h1.clientId;
+
+    // 1. 手机空队列提交点歌并成功返回 202
+    h1.elements.get('host-ask-input').value = '给我放点陶喆';
+    h1.elements.get('host-ask-form').dispatchEvent({ type: 'submit', preventDefault: () => {} });
+    await new Promise(r => setTimeout(r, 20));
+    expect(sharedSession.get('claudio_client_id')).toBe(mobileId);
+    expect(sharedSession.get('claudio_standalone_direct')).toBe('1');
+    h1.cleanup();
+    cleanups.pop();
+
+    // 2. 模拟手机系统回收后重载页面（内存状态归零，仅保留同标签页 sessionStorage）
+    const desktopTrackRequests = [];
+    const desktopLossless = {
+      title: '电脑正在放的无损歌',
+      artist: 'PC',
+      kugouId: 'h-desktop-flac',
+      audioUrl: '/api/proxy?u=pc.flac',
+      audioQuality: 'flac',
+    };
+    const h2 = await mountPlayerHarness({
+      standalone: true,
+      sessionStore: sharedSession,
+      fetchHandler: async url => {
+        const s = String(url);
+        if (s.startsWith('/api/now')) {
+          return { ok: true, status: 200, json: async () => ({ queue: [desktopLossless], index: 0, paused: false, lastSay: '电脑在播' }) };
+        }
+        if (s.includes('hash=h-desktop-flac')) {
+          desktopTrackRequests.push(s);
+          return new Promise(() => {}); // 永不返回，模拟慢速桌面无损取链
+        }
+        if (s.includes('hash=h-mobile-song')) {
+          return { ok: true, status: 200, json: async () => ({ url: '/api/proxy?u=mobile-128.mp3', audioQuality: '128' }) };
+        }
+        return undefined;
+      },
+    });
+    cleanups.push(h2.cleanup);
+    expect(h2.clientId).toBe(mobileId);
+
+    // 3. 早于 identify 补发的桌面 hello 与 /api/now 均不得灌入手机端
+    h2.player.applyRuntime({ queue: [desktopLossless], index: 0, paused: false, lastSay: '电脑在播' });
+    await h2.player.syncFromServer({ silent: true, keepOverlay: true });
+    await new Promise(r => setTimeout(r, 20));
+    expect(desktopTrackRequests).toHaveLength(0);
+    expect(h2.elements.get('np-title').textContent).toBe('');
+
+    // 4. identify 离线补发的手机歌单到达 → 正常绑定并起播
+    h2.player.applyExternalQueue({
+      targetClientId: mobileId,
+      mode: 'replace',
+      say: '陶喆安排上啦',
+      tracks: [{
+        title: '就是爱你',
+        artist: '陶喆',
+        kugouId: 'h-mobile-song',
+        audioUrl: '/api/proxy?u=mobile.flac',
+        audioQuality: 'flac',
+      }],
+    });
+    await new Promise(r => setTimeout(r, 30));
+    expect(h2.elements.get('np-title').textContent).toBe('就是爱你');
+    expect(h2.elements.get('host-line').textContent).toBe('陶喆安排上啦');
+    expect(h2.audio.src).toBe('/api/proxy?u=mobile-128.mp3');
+    expect(h2.audio.paused).toBe(false);
   });
 });

@@ -22,7 +22,7 @@ import {
   trackProviderLabel,
 } from '../player-mode.js';
 import { readLocalVolume, writeLocalVolume } from '../volume-memory.js';
-import { getClientId } from '../client-id.js';
+import { getClientId, readStandaloneDirectState, writeStandaloneDirectState } from '../client-id.js';
 import { wantsPlaybackHere, requestPlaybackHere } from '../leader-claim.js';
 import { detectStandaloneMobile } from '../mobile-mode.js';
 import { hostSprite, PIXEL_HOST_SPRITES, readPixelHostEnabled } from '../host-mood.js';
@@ -125,8 +125,18 @@ const LOSSLESS_QUALITIES = new Set(['viper_clear', 'viper_atmos', 'high', 'flac'
 const REMOTE_COMPACT_QUALITY = '128';
 let primingGesture = false;
 let manualQualitySelected = false;
-// 手机独立端已收到定向推歌/播控/文字回复后置真，避免断线重连时的 /api/now 或 hello 覆盖本机状态。
-let standaloneDirectStateReceived = false;
+// 手机独立端提交点歌或收到定向推歌/播控/文字回复后置真并写入同标签页 sessionStorage，
+// 避免断线重连或后台标签页重载时早到的桌面 hello / /api/now 覆盖本机状态。
+let standaloneDirectStateReceived = readStandaloneDirectState();
+
+function isStandaloneDirectSession() {
+  return standaloneDirectStateReceived || hostAskPending || readStandaloneDirectState();
+}
+
+function markStandaloneDirectSession() {
+  standaloneDirectStateReceived = true;
+  writeStandaloneDirectState();
+}
 
 function hasRealAudioSrc(el = audio) {
   if (!el || el.dataset?.keepalive === 'true') return false;
@@ -322,6 +332,13 @@ function resetAutoFailureGuard({ clearRefreshed = false } = {}) {
   pendingEndReport = null;
   clearEndFallbackTimer();
   if (clearRefreshed) refreshedTrackTokens.clear();
+}
+
+// 替换整条队列时使旧队列在途取链失效，避免新旧队列同为 index 0 触发 claimPlayLoad(0, 0) 死锁。
+function invalidateInFlightPlayLoad() {
+  playLoadIndex = null;
+  activePlayLoadSeq = ++playLoadSeq;
+  suppressPauseSync = false;
 }
 
 function trackResolvableId(track) {
@@ -1843,6 +1860,7 @@ function bindHostAskForm() {
         throw new Error(data.error || `HTTP ${r.status}`);
       }
       input.value = '';
+      if (state.standalone) markStandaloneDirectSession();
       setHostAskPending(true, '已发给主持人，正在为你处理…');
     } catch (err) {
       if (keepaliveStarted || waitKeepalive.isActive()) waitKeepalive.stop({ pause: true });
@@ -1858,8 +1876,8 @@ export function applyRuntime(runtime, { origin } = {}) {
   // 自己刚 POST 出去的状态又广播回来时，不再 play / pause / playIndex。
   if (isOwnEcho(origin, getClientId())) return;
   if (state.standalone) {
-    // 手机独立播放模式：只在本端空队列且未收到过定向状态时顺手借用一次初始歌单，之后完全不受电脑端广播打断。
-    if (!state.queue.length && !standaloneDirectStateReceived && Array.isArray(runtime.queue) && runtime.queue.length) {
+    // 手机独立播放模式：只在本端空队列且未进入定向点歌会话时顺手借用一次初始歌单，之后完全不受电脑端广播打断。
+    if (!state.queue.length && !isStandaloneDirectSession() && Array.isArray(runtime.queue) && runtime.queue.length) {
       if ('activeAgent' in runtime) activeAgent = runtime.activeAgent || null;
       rememberQueueMeta(runtime);
       state.queue = runtime.queue;
@@ -1944,7 +1962,7 @@ export function applyExternalQueue({ mode, tracks, say, reason, queuedAt: at, ag
   const list = Array.isArray(tracks) ? tracks.filter(track => track && track.title) : [];
   if (!list.length) return;
   if (targetClientId === getClientId()) {
-    standaloneDirectStateReceived = true;
+    markStandaloneDirectSession();
     setHostAskPending(false);
   }
   if (agentName || agentId) {
@@ -1968,6 +1986,7 @@ export function applyExternalQueue({ mode, tracks, say, reason, queuedAt: at, ag
     state.queue = [...state.queue, ...list];
   } else {
     resetAutoFailureGuard({ clearRefreshed: true });
+    invalidateInFlightPlayLoad();
     state.queue = list;
     state.index = 0;
     state.offset = 0;
@@ -1996,7 +2015,7 @@ export function applyClientControl(evt = {}) {
   if (!evt) return;
   if (evt.targetClientId && evt.targetClientId !== getClientId()) return;
   if (evt.targetClientId === getClientId()) {
-    standaloneDirectStateReceived = true;
+    markStandaloneDirectSession();
     setHostAskPending(false);
   }
   if (evt.say) setHostLineText(evt.say);
@@ -2052,8 +2071,12 @@ export function applyHostReply(evt = {}) {
   if (!evt || !evt.text) return;
   if (evt.targetClientId && evt.targetClientId !== getClientId()) return;
   if (evt.targetClientId === getClientId() || state.standalone) {
-    standaloneDirectStateReceived = true;
-    waitKeepalive.stop({ pause: true });
+    markStandaloneDirectSession();
+    // 已有在途自动起播任务（如 [external-queue, host-reply] 连发且首曲正在异步取链）时不提前掐断保活，
+    // 交由 bindAndStartTrack 无缝交棒或 playIndex 失败分支兜底释放。
+    if (!(playLoadIndex != null && desiredAutoplay)) {
+      waitKeepalive.stop({ pause: true });
+    }
   }
   setHostAskPending(false, evt.text);
 }
@@ -2375,6 +2398,7 @@ export function initPlayer() {
     const queue = Array.isArray(e.detail) ? e.detail : [];
     if (!queue.length) return;
     resetAutoFailureGuard({ clearRefreshed: true });
+    invalidateInFlightPlayLoad();
     state.queue = queue;
     state.index = 0;
     state.offset = 0;
@@ -2400,14 +2424,14 @@ export async function syncFromServer(options = {}) {
 async function bootCurrent({ silent = false, keepOverlay = false } = {}) {
   if (location.protocol === 'file:') return;
   // 手机独立播放模式下重连/切回前台时不重置本机队列与播放状态。
-  if (state.standalone && (state.queue.length > 0 || standaloneDirectStateReceived)) return;
+  if (state.standalone && (state.queue.length > 0 || isStandaloneDirectSession())) return;
 
   try {
     const r = await fetch('/api/now');
     if (!r.ok) return;
     const data = await r.json();
-    // fetch 期间若手机已通过 WS 离线补发收到定向歌单/回复，绝不用桌面 /api/now 覆写。
-    if (state.standalone && (state.queue.length > 0 || standaloneDirectStateReceived)) return;
+    // fetch 期间若手机已提交点歌或通过 WS 离线补发收到定向歌单/回复，绝不用桌面 /api/now 覆写。
+    if (state.standalone && (state.queue.length > 0 || isStandaloneDirectSession())) return;
     const prevQueueLength = state.queue.length;
     const prevAbsoluteIndex = prevQueueLength ? state.index + state.offset : -1;
     const prevTrackKey = prevQueueLength ? trackKey(state.queue[state.index]) : '';
