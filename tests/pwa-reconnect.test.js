@@ -45,17 +45,18 @@ describe('WS 断线重连', () => {
   });
 });
 
-describe('Chrome 播放', () => {
-  it('audio 用 preload=metadata，Chrome 才能在被 autoplay 拦住时先拿到时长', () => {
+describe('播放页预加载与桌面端独占启动', () => {
+  it('audio 用 preload=metadata，浏览器打开 PWA 时也能先拿到时长', () => {
     expect(html).toContain('preload="metadata"');
     expect(html).not.toContain('preload="none"');
   });
 
-  it('打开播放页的脚本用 Chrome 并放开 autoplay policy', () => {
+  it('open-player.ps1 彻底禁止回退 Chrome/Edge 浏览器播放', () => {
     const ps1 = fs.readFileSync('./scripts/open-player.ps1', 'utf8');
-    expect(ps1).toContain('chrome.exe');
-    expect(ps1).toContain('--autoplay-policy=no-user-gesture-required');
-    expect(ps1).toContain('--user-data-dir=');
+    expect(ps1).toContain('desktop\\main.cjs');
+    expect(ps1).not.toContain('chrome.exe');
+    expect(ps1).not.toContain('--autoplay-policy=');
+    expect(ps1).not.toContain('--user-data-dir=');
     expect(ps1).not.toContain('msedge');
   });
 });

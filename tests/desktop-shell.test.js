@@ -320,16 +320,18 @@ describe('desktop theme icons', () => {
   });
 });
 
-describe('open-player.ps1 混合启动契约', () => {
-  it('保持纯 ASCII、Chrome 参数契约，并支持优先启动桌面客户端', () => {
+describe('open-player.ps1 纯桌面启动契约', () => {
+  it('保持纯 ASCII，仅启动 Electron 桌面客户端，且彻底移除浏览器/Chrome 回退参数与分支', () => {
     const ps1 = fs.readFileSync(path.resolve('scripts/open-player.ps1'), 'utf8');
     // 纯 ASCII 保证 PowerShell 5 无 BOM 安全解析
     expect(/^[\x00-\x7F]*$/.test(ps1)).toBe(true);
     expect(ps1).toContain('desktop\\main.cjs');
-    expect(ps1).toContain('[switch]$Browser');
-    expect(ps1).toContain('chrome.exe');
-    expect(ps1).toContain('--autoplay-policy=no-user-gesture-required');
-    expect(ps1).toContain('--user-data-dir=');
+    expect(ps1).not.toContain('[switch]$Browser');
+    expect(ps1).not.toContain('[switch]$Tab');
+    expect(ps1).not.toContain('$ProfileDir');
+    expect(ps1).not.toContain('chrome.exe');
+    expect(ps1).not.toContain('--autoplay-policy=');
+    expect(ps1).not.toContain('--user-data-dir=');
     expect(ps1).not.toContain('msedge');
   });
 });
