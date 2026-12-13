@@ -1,4 +1,4 @@
-# Open the Claudio desktop player (Electron native window) or explicit Chrome mode.
+# Open the Claudio desktop player (Electron native window).
 # PowerShell 5 compatible. Keep this file ASCII.
 #
 # Why desktop launch delegates to Explorer Shell COM (with WinSta0\Default fallback):
@@ -9,24 +9,10 @@
 # ShellExecute launches Claudio directly on WinSta0\Default under the user's clean
 # desktop environment and outside the transient command Job Object, so the window
 # stays visible and the system tray works without errors.
-#
-# Why --autoplay-policy=no-user-gesture-required (explicit -Browser/-Tab mode):
-# Chrome's default autoplay policy rejects autoplay with sound when there was no
-# user gesture. play() throws NotAllowedError and the media element never starts
-# loading (readyState stays 0), so the page just sits on the unlock overlay.
-# With this switch Chrome behaves like Edge and plays on open.
-#
-# --disable-backgrounding-occluded-windows: Chrome throttles media loading in a
-# window it thinks is occluded (behind another window, or off-screen). Without
-# this, audio readyState stays 0 while the page is covered.
-#
-# Uses its own profile dir so the daily Chrome profile is left alone.
 
+[CmdletBinding()]
 param(
   [string]$BaseUrl = 'http://127.0.0.1:8080',
-  [string]$ProfileDir = (Join-Path $env:LOCALAPPDATA 'Claudio\chrome-profile'),
-  [switch]$Tab,
-  [switch]$Browser,
   [int]$TimeoutSeconds = 20
 )
 
@@ -36,16 +22,15 @@ $repoRoot = Split-Path -Parent $PSScriptRoot
 $electronExe = Join-Path $repoRoot 'node_modules\electron\dist\electron.exe'
 $desktopMain = Join-Path $repoRoot 'desktop\main.cjs'
 
-if (-not $Tab -and -not $Browser) {
-  if (-not (Test-Path $electronExe)) {
-    throw "Claudio desktop binary not found: $electronExe. Run 'npm ci' (or 'node node_modules/electron/install.js') first."
-  }
-  if (-not (Test-Path $desktopMain)) {
-    throw "Claudio desktop entry not found: $desktopMain"
-  }
+if (-not (Test-Path $electronExe)) {
+  throw "Claudio desktop binary not found: $electronExe. Run 'npm ci' (or 'node node_modules/electron/install.js') first."
+}
+if (-not (Test-Path $desktopMain)) {
+  throw "Claudio desktop entry not found: $desktopMain"
+}
 
-  if (-not ('ClaudioDesktopWin32' -as [type])) {
-    $win32Source = @'
+if (-not ('ClaudioDesktopWin32' -as [type])) {
+  $win32Source = @'
 using System;
 using System.Collections;
 using System.Collections.Generic;
@@ -386,174 +371,145 @@ public static class ClaudioDesktopWin32 {
   }
 }
 '@
-    Add-Type -TypeDefinition $win32Source -Language CSharp
-  }
+  Add-Type -TypeDefinition $win32Source -Language CSharp
+}
 
-  function Get-ClaudioElectronMainProcesses {
-    $procs = Get-CimInstance Win32_Process -Filter "Name = 'electron.exe'" -ErrorAction SilentlyContinue
-    if (-not $procs) { return @() }
-    return @($procs | Where-Object {
-      $_.CommandLine -and
-      ($_.CommandLine -match 'desktop[/\\]main\.cjs') -and
-      ($_.CommandLine -notmatch '--type=')
-    })
-  }
+function Get-ClaudioElectronMainProcesses {
+  $procs = Get-CimInstance Win32_Process -Filter "Name = 'electron.exe'" -ErrorAction SilentlyContinue
+  if (-not $procs) { return @() }
+  return @($procs | Where-Object {
+    $_.CommandLine -and
+    ($_.CommandLine -match 'desktop[/\\]main\.cjs') -and
+    ($_.CommandLine -notmatch '--type=')
+  })
+}
 
-  function Select-VisibleMainWindow($windows) {
-    if (-not $windows) { return $null }
-    return $windows | Where-Object {
-      $_.ClassName -eq 'Chrome_WidgetWin_1' -and
-      $_.Visible -and
-      (-not $_.Iconic) -and
-      $_.Width -ge 200 -and
-      $_.Height -ge 80
-    } | Select-Object -First 1
-  }
+function Select-VisibleMainWindow($windows) {
+  if (-not $windows) { return $null }
+  return $windows | Where-Object {
+    $_.ClassName -eq 'Chrome_WidgetWin_1' -and
+    $_.Visible -and
+    (-not $_.Iconic) -and
+    $_.Width -ge 200 -and
+    $_.Height -ge 80
+  } | Select-Object -First 1
+}
 
-  # Clean stale Claudio Electron main processes trapped on non-Default hidden desktops
-  # (they hold the single-instance lock while having zero windows on WinSta0\Default).
-  $existingMains = @(Get-ClaudioElectronMainProcesses)
-  if ($existingMains.Count -gt 0) {
-    $existingPids = [int[]]@($existingMains | ForEach-Object { [int]$_.ProcessId })
-    $defaultWindows = @([ClaudioDesktopWin32]::FindWindowsOnDefaultDesktop($existingPids))
-    $pidsOnDefault = @{}
-    foreach ($w in $defaultWindows) {
-      if ($w.ClassName -eq 'Chrome_WidgetWin_1' -or $w.ClassName -eq 'Electron_NotifyIconHostWindow') {
-        $pidsOnDefault[$w.Pid] = $true
-      }
-    }
-    $now = Get-Date
-    foreach ($proc in $existingMains) {
-      $procId = [int]$proc.ProcessId
-      if (-not $pidsOnDefault.ContainsKey($procId)) {
-        $ageSeconds = 999
-        if ($proc.CreationDate) {
-          $ageSeconds = ($now - $proc.CreationDate).TotalSeconds
-        }
-        if ($ageSeconds -ge 2) {
-          Write-Host "Cleaning windowless hidden-desktop Claudio Electron process PID=$procId"
-          & taskkill /pid $procId /T /F 2>&1 | Out-Null
-          $waitClean = (Get-Date).AddSeconds(3)
-          while ((Get-Date) -lt $waitClean) {
-            if (-not (Get-Process -Id $procId -ErrorAction SilentlyContinue)) { break }
-            Start-Sleep -Milliseconds 100
-          }
-        }
-      }
+# Clean stale Claudio Electron main processes trapped on non-Default hidden desktops
+# (they hold the single-instance lock while having zero windows on WinSta0\Default).
+$existingMains = @(Get-ClaudioElectronMainProcesses)
+if ($existingMains.Count -gt 0) {
+  $existingPids = [int[]]@($existingMains | ForEach-Object { [int]$_.ProcessId })
+  $defaultWindows = @([ClaudioDesktopWin32]::FindWindowsOnDefaultDesktop($existingPids))
+  $pidsOnDefault = @{}
+  foreach ($w in $defaultWindows) {
+    if ($w.ClassName -eq 'Chrome_WidgetWin_1' -or $w.ClassName -eq 'Electron_NotifyIconHostWindow') {
+      $pidsOnDefault[$w.Pid] = $true
     }
   }
-
-  # Only an explicit -BaseUrl should bypass the desktop supervisor's backend auto-start.
-  # Pass via CLI --url so both Explorer ShellExecute and CreateProcessW forward it cleanly
-  # without mutating the caller's environment.
-  $explicitUrlArg = $null
-  $electronArgs = '"' + $desktopMain + '"'
-  if ($PSBoundParameters.ContainsKey('BaseUrl')) {
-    $explicitUrlArg = $BaseUrl
-    $electronArgs = $electronArgs + ' "--url=' + $BaseUrl + '"'
-  }
-
-  $launch = [ClaudioDesktopWin32]::LaunchOnDefaultDesktop(
-    $electronExe,
-    $electronArgs,
-    $repoRoot,
-    $explicitUrlArg
-  )
-
-  try {
-    $deadline = (Get-Date).AddSeconds([Math]::Max(5, $TimeoutSeconds))
-    $secondInstanceDeadline = $null
-    $verifiedWindow = $null
-
-    while ((Get-Date) -lt $deadline) {
-      $activeMains = @(Get-ClaudioElectronMainProcesses)
-      $candidatePids = New-Object System.Collections.Generic.List[int]
-      if ($launch.Pid -gt 0) {
-        $candidatePids.Add($launch.Pid)
+  $now = Get-Date
+  foreach ($proc in $existingMains) {
+    $procId = [int]$proc.ProcessId
+    if (-not $pidsOnDefault.ContainsKey($procId)) {
+      $ageSeconds = 999
+      if ($proc.CreationDate) {
+        $ageSeconds = ($now - $proc.CreationDate).TotalSeconds
       }
-      foreach ($p in $activeMains) {
-        $pidVal = [int]$p.ProcessId
-        if (-not $candidatePids.Contains($pidVal)) {
-          $candidatePids.Add($pidVal)
+      if ($ageSeconds -ge 2) {
+        Write-Host "Cleaning windowless hidden-desktop Claudio Electron process PID=$procId"
+        & taskkill /pid $procId /T /F 2>&1 | Out-Null
+        $waitClean = (Get-Date).AddSeconds(3)
+        while ((Get-Date) -lt $waitClean) {
+          if (-not (Get-Process -Id $procId -ErrorAction SilentlyContinue)) { break }
+          Start-Sleep -Milliseconds 100
         }
       }
-
-      if ($candidatePids.Count -gt 0) {
-        $winList = @([ClaudioDesktopWin32]::FindWindowsOnDefaultDesktop($candidatePids.ToArray()))
-        $hit = Select-VisibleMainWindow $winList
-        if ($hit) {
-          # Re-check after a short settle interval so transient/crashing windows do not pass.
-          Start-Sleep -Milliseconds 300
-          $recheck = @([ClaudioDesktopWin32]::FindWindowsOnDefaultDesktop([int[]]@($hit.Pid)))
-          $confirmed = Select-VisibleMainWindow $recheck
-          if ($confirmed) {
-            $verifiedWindow = $confirmed
-            break
-          }
-        }
-      }
-
-      if ($launch.ProcessHandle -ne [IntPtr]::Zero) {
-        [uint32]$exitCode = 0
-        if ([ClaudioDesktopWin32]::HasProcessExited($launch.ProcessHandle, [ref]$exitCode)) {
-          if ($exitCode -ne 0) {
-            throw "Claudio desktop process PID=$($launch.Pid) exited with code $exitCode before showing a visible window on WinSta0\Default."
-          }
-          # Exit code 0 happens when handing off to an already-running single instance.
-          if (-not $secondInstanceDeadline) {
-            $secondInstanceDeadline = (Get-Date).AddSeconds(3)
-          } elseif ((Get-Date) -ge $secondInstanceDeadline) {
-            throw "Claudio desktop launcher PID=$($launch.Pid) exited with code 0 (single-instance handoff), but no visible Claudio window appeared on WinSta0\Default."
-          }
-        }
-      }
-
-      Start-Sleep -Milliseconds 250
     }
-
-    if (-not $verifiedWindow) {
-      $callerDesk = [ClaudioDesktopWin32]::GetCurrentDesktopPath()
-      $activePids = @(Get-ClaudioElectronMainProcesses | ForEach-Object { $_.ProcessId }) -join ','
-      throw "Timed out waiting for a visible Claudio desktop window on WinSta0\Default (mode=$($launch.Mode), callerDesktop=$callerDesk, launchedPid=$($launch.Pid), activeClaudioPids=[$activePids])."
-    }
-
-    $hwndHex = ('0x{0:X}' -f $verifiedWindow.Hwnd)
-    if ($PSBoundParameters.ContainsKey('BaseUrl')) {
-      Write-Host "Claudio desktop opened: $BaseUrl"
-    } else {
-      Write-Host 'Claudio desktop opened (backend auto-start)'
-    }
-    Write-Host "Window verified on WinSta0\Default: mode=$($launch.Mode) PID=$($verifiedWindow.Pid) HWND=$hwndHex ($($verifiedWindow.Hwnd)) Visible=True Size=$($verifiedWindow.Width)x$($verifiedWindow.Height) Title=$($verifiedWindow.Title)"
-    exit 0
-  } finally {
-    [ClaudioDesktopWin32]::ReleaseHandle($launch.ProcessHandle)
   }
 }
 
-$roots = @($env:ProgramFiles, ${env:ProgramFiles(x86)}, $env:LOCALAPPDATA) | Where-Object { $_ }
-$chrome = $null
-foreach ($root in $roots) {
-  $candidate = Join-Path $root 'Google\Chrome\Application\chrome.exe'
-  if (Test-Path $candidate) { $chrome = $candidate; break }
+# Only an explicit -BaseUrl should bypass the desktop supervisor's backend auto-start.
+# Pass via CLI --url so both Explorer ShellExecute and CreateProcessW forward it cleanly
+# without mutating the caller's environment.
+$explicitUrlArg = $null
+$electronArgs = '"' + $desktopMain + '"'
+if ($PSBoundParameters.ContainsKey('BaseUrl')) {
+  $explicitUrlArg = $BaseUrl
+  $electronArgs = $electronArgs + ' "--url=' + $BaseUrl + '"'
 }
 
-if (-not $chrome) {
-  throw 'chrome.exe not found. Install Google Chrome first.'
-}
-
-New-Item -ItemType Directory -Force -Path $ProfileDir | Out-Null
-
-$chromeArgs = @(
-  '--autoplay-policy=no-user-gesture-required',
-  '--disable-backgrounding-occluded-windows',
-  '--disable-renderer-backgrounding',
-  "--user-data-dir=$ProfileDir",
-  '--no-first-run',
-  '--no-default-browser-check'
+$launch = [ClaudioDesktopWin32]::LaunchOnDefaultDesktop(
+  $electronExe,
+  $electronArgs,
+  $repoRoot,
+  $explicitUrlArg
 )
-# App mode by default (no address bar). Use -Tab for a normal tab.
-if ($Tab) { $chromeArgs += $BaseUrl } else { $chromeArgs += "--app=$BaseUrl" }
 
-Start-Process -FilePath $chrome -ArgumentList $chromeArgs
-Write-Host "Chrome opened: $BaseUrl"
-Write-Host "profile: $ProfileDir"
+try {
+  $deadline = (Get-Date).AddSeconds([Math]::Max(5, $TimeoutSeconds))
+  $secondInstanceDeadline = $null
+  $verifiedWindow = $null
+
+  while ((Get-Date) -lt $deadline) {
+    $activeMains = @(Get-ClaudioElectronMainProcesses)
+    $candidatePids = New-Object System.Collections.Generic.List[int]
+    if ($launch.Pid -gt 0) {
+      $candidatePids.Add($launch.Pid)
+    }
+    foreach ($p in $activeMains) {
+      $pidVal = [int]$p.ProcessId
+      if (-not $candidatePids.Contains($pidVal)) {
+        $candidatePids.Add($pidVal)
+      }
+    }
+
+    if ($candidatePids.Count -gt 0) {
+      $winList = @([ClaudioDesktopWin32]::FindWindowsOnDefaultDesktop($candidatePids.ToArray()))
+      $hit = Select-VisibleMainWindow $winList
+      if ($hit) {
+        # Re-check after a short settle interval so transient/crashing windows do not pass.
+        Start-Sleep -Milliseconds 300
+        $recheck = @([ClaudioDesktopWin32]::FindWindowsOnDefaultDesktop([int[]]@($hit.Pid)))
+        $confirmed = Select-VisibleMainWindow $recheck
+        if ($confirmed) {
+          $verifiedWindow = $confirmed
+          break
+        }
+      }
+    }
+
+    if ($launch.ProcessHandle -ne [IntPtr]::Zero) {
+      [uint32]$exitCode = 0
+      if ([ClaudioDesktopWin32]::HasProcessExited($launch.ProcessHandle, [ref]$exitCode)) {
+        if ($exitCode -ne 0) {
+          throw "Claudio desktop process PID=$($launch.Pid) exited with code $exitCode before showing a visible window on WinSta0\Default."
+        }
+        # Exit code 0 happens when handing off to an already-running single instance.
+        if (-not $secondInstanceDeadline) {
+          $secondInstanceDeadline = (Get-Date).AddSeconds(3)
+        } elseif ((Get-Date) -ge $secondInstanceDeadline) {
+          throw "Claudio desktop launcher PID=$($launch.Pid) exited with code 0 (single-instance handoff), but no visible Claudio window appeared on WinSta0\Default."
+        }
+      }
+    }
+
+    Start-Sleep -Milliseconds 250
+  }
+
+  if (-not $verifiedWindow) {
+    $callerDesk = [ClaudioDesktopWin32]::GetCurrentDesktopPath()
+    $activePids = @(Get-ClaudioElectronMainProcesses | ForEach-Object { $_.ProcessId }) -join ','
+    throw "Timed out waiting for a visible Claudio desktop window on WinSta0\Default (mode=$($launch.Mode), callerDesktop=$callerDesk, launchedPid=$($launch.Pid), activeClaudioPids=[$activePids])."
+  }
+
+  $hwndHex = ('0x{0:X}' -f $verifiedWindow.Hwnd)
+  if ($PSBoundParameters.ContainsKey('BaseUrl')) {
+    Write-Host "Claudio desktop opened: $BaseUrl"
+  } else {
+    Write-Host 'Claudio desktop opened (backend auto-start)'
+  }
+  Write-Host "Window verified on WinSta0\Default: mode=$($launch.Mode) PID=$($verifiedWindow.Pid) HWND=$hwndHex ($($verifiedWindow.Hwnd)) Visible=True Size=$($verifiedWindow.Width)x$($verifiedWindow.Height) Title=$($verifiedWindow.Title)"
+  exit 0
+} finally {
+  [ClaudioDesktopWin32]::ReleaseHandle($launch.ProcessHandle)
+}

@@ -39,8 +39,9 @@ describe('open-player.ps1 桌面启动与 WinSta0\\Default 窗口校验', () => 
     expect(ps1).toContain('Timed out waiting for a visible Claudio desktop window');
   });
 
-  it('未传 -Browser/-Tab 时若缺少 Electron 二进制直接报错，绝不静默降级打开浏览器', () => {
-    expect(ps1).toMatch(/if \(-not \$Tab -and -not \$Browser\)\s*\{[\s\S]*throw "Claudio desktop binary not found/);
+  it('彻底移除 -Browser/-Tab 开关，若缺少 Electron 二进制直接报错而不回退任何浏览器', () => {
+    expect(ps1).not.toMatch(/\$Browser|\$Tab|chrome\.exe/i);
+    expect(ps1).toContain('throw "Claudio desktop binary not found');
   });
 });
 
