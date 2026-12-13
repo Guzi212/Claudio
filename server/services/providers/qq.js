@@ -3,6 +3,7 @@ import { dbApi } from '../../db.js';
 import { axiosProxyOptions } from '../../outbound-proxy.js';
 import { getWithDefault as getSettingWithDefault } from '../settings.js';
 import { REFRESHED_AT_PREF as QQ_REFRESHED_AT_PREF } from '../qq-login.js';
+import { readRenewFailure } from '../renew-status.js';
 import {
   MusicProvider,
   decodeTrackId,
@@ -49,8 +50,16 @@ export class QQMusicProvider extends MusicProvider {
       expiresInHours: null,
     };
     if (!this.isEnabled()) {
-      return { ok: false, configured: false, ...empty, detail: 'not configured' };
+      return {
+        ok: false,
+        configured: false,
+        ...empty,
+        lastRenewError: null,
+        lastRenewFailedAt: null,
+        detail: 'not configured',
+      };
     }
+    const renewStatus = readRenewFailure('qq', { db: dbApi });
     try {
       const res = await this._client(3_000).get('/health');
       const d = res.data || {};
@@ -61,6 +70,7 @@ export class QQMusicProvider extends MusicProvider {
           ok: Boolean(d.ok),
           configured: true,
           ...empty,
+          ...renewStatus,
           detail: d.detail || 'online · unauthenticated (search only)',
         };
       }
@@ -101,6 +111,7 @@ export class QQMusicProvider extends MusicProvider {
         expiresAt,
         expiresInHours,
         ...(expired ? { expired: true } : {}),
+        ...renewStatus,
         detail: detailParts.join(' · '),
       };
     } catch (err) {
@@ -108,6 +119,7 @@ export class QQMusicProvider extends MusicProvider {
         ok: false,
         configured: true,
         ...empty,
+        ...renewStatus,
         detail: err.code === 'ECONNREFUSED' ? 'qq api not running' : err.message,
       };
     }

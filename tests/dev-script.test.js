@@ -151,6 +151,57 @@ describe('scripts/dev', () => {
     expect(spawnProcess.mock.calls[0][2].env.KUGOU_API_PROXY).toBeUndefined();
   });
 
+  it('继承 ALL_PROXY 等宿主代理时 kugouEnv 不携带，同时保留 KUGOU_PROXY → KUGOU_API_PROXY 转发与既有 KUGOU_API_PROXY', async () => {
+    const { startDev } = await import('../scripts/dev.js');
+    const spawn1 = vi.fn(() => fakeChild());
+
+    await startDev({
+      env: {
+        KUGOU_PROXY: 'http://127.0.0.1:7897',
+        HTTP_PROXY: 'http://127.0.0.1:7897',
+        HTTPS_PROXY: 'http://127.0.0.1:7897',
+        ALL_PROXY: 'socks5://127.0.0.1:7897',
+        http_proxy: 'http://127.0.0.1:7897',
+        https_proxy: 'http://127.0.0.1:7897',
+        all_proxy: 'socks5://127.0.0.1:7897',
+      },
+      projectRoot: '/Users/me/workspace/Claudio',
+      platform: 'darwin',
+      isApiReachable: async () => false,
+      waitForApi: async () => true,
+      spawnProcess: spawn1,
+      log: () => {},
+      error: () => {},
+    });
+
+    const kugouEnv1 = spawn1.mock.calls[0][2].env;
+    expect(kugouEnv1.KUGOU_API_PROXY).toBe('http://127.0.0.1:7897');
+    for (const k of ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy']) {
+      expect(kugouEnv1[k]).toBeUndefined();
+    }
+
+    const spawn2 = vi.fn(() => fakeChild());
+    await startDev({
+      env: {
+        KUGOU_API_PROXY: 'http://127.0.0.1:7899',
+        ALL_PROXY: 'socks5://127.0.0.1:7897',
+        all_proxy: 'socks5://127.0.0.1:7897',
+      },
+      projectRoot: '/Users/me/workspace/Claudio',
+      platform: 'darwin',
+      isApiReachable: async () => false,
+      waitForApi: async () => true,
+      spawnProcess: spawn2,
+      log: () => {},
+      error: () => {},
+    });
+
+    const kugouEnv2 = spawn2.mock.calls[0][2].env;
+    expect(kugouEnv2.KUGOU_API_PROXY).toBe('http://127.0.0.1:7899');
+    expect(kugouEnv2.ALL_PROXY).toBeUndefined();
+    expect(kugouEnv2.all_proxy).toBeUndefined();
+  });
+
   it('上游已在跑时提醒 KUGOU_PROXY 没有注入进去', async () => {
     const { startDev } = await import('../scripts/dev.js');
     const logs = [];

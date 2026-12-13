@@ -8,6 +8,7 @@ import axios from 'axios';
 import 'dotenv/config';
 import { dbApi } from '../db.js';
 import { axiosProxyOptions } from '../outbound-proxy.js';
+import { clearRenewFailure, recordRenewFailure } from './renew-status.js';
 
 export const REFRESHED_AT_PREF = 'qq_token_refreshed_at';
 export const MUSICID_PREF = 'qq_musicid';
@@ -81,6 +82,7 @@ export async function renewToken({
   if (data.musicid) {
     db.setPref(MUSICID_PREF, String(data.musicid));
   }
+  clearRenewFailure('qq', { db });
   return {
     ok: true,
     musicid: Number(data.musicid || 0),
@@ -134,6 +136,7 @@ export async function ensureLogin({
     return { ok: true, source: 'renewed' };
   }
 
+  recordRenewFailure('qq', renewed.reason, { db, now });
   console.warn('[qq-login] 续期未成功（继续使用当前凭证）：', renewed.reason);
   return { ok: true, source: 'file' };
 }
@@ -164,6 +167,7 @@ export async function runRefreshTick({
   if (r.ok) {
     log(`[qq-login] 巡检：凭证已续期 (musicid=${r.musicid || status.musicid || '?'})`);
   } else {
+    recordRenewFailure('qq', r.reason, { db, now });
     log('[qq-login] 巡检：续期未成功 ·', r.reason);
   }
   return r;

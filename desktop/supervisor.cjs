@@ -136,8 +136,10 @@ function createSupervisor({
     if (!existsSyncImpl(path.join(kugouApiDir, 'package.json'))) {
       return { started: false, missingDir: true };
     }
+    // 剥掉宿主代理 env（如 Clash socks5:// ALL_PROXY），防止 KuGouMusicApi 的 axios
+    // 在 /login/token 等 HTTP 接口触发 ERR_ASSERTION；显式 KUGOU_PROXY 仍通过 KUGOU_API_PROXY 透传。
     const kugouEnv = {
-      ...cleanChildEnv(env),
+      ...cleanChildEnv(env, { stripProxy: true }),
       PORT: String(kugouPort),
       HOST: '127.0.0.1',
       ...(kugouProxy ? { KUGOU_API_PROXY: kugouProxy } : {}),

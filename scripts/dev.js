@@ -9,6 +9,14 @@ const THIS_FILE = fileURLToPath(import.meta.url);
 const PROJECT_ROOT = path.resolve(path.dirname(THIS_FILE), '..');
 const DEFAULT_WAIT_MS = 20_000;
 const DEFAULT_INTERVAL_MS = 500;
+const PROXY_ENV_KEYS = ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy'];
+
+function stripProxyEnv(targetEnv) {
+  for (const key of PROXY_ENV_KEYS) {
+    delete targetEnv[key];
+  }
+  return targetEnv;
+}
 
 function sleep(ms) {
   return new Promise(resolve => setTimeout(resolve, ms));
@@ -156,11 +164,14 @@ export async function startDev({
     ...env,
     KUGOU_API_BASE: config.kugouApiBase,
   };
-  // 上游 util/runtime.js 的 resolveProxy() 只读 KUGOU_API_PROXY，不读 HTTP(S)_PROXY。
-  // 所以这里不设置 HTTP_PROXY / HTTPS_PROXY，只把 Claudio 的 KUGOU_PROXY 抄给上游。
-  const kugouEnv = config.kugouProxy
-    ? { ...childEnv, KUGOU_API_PROXY: config.kugouProxy }
-    : { ...childEnv };
+  // 上游 KuGouMusicApi 的 axios 1.x 会通过 proxy-from-env 拾取宿主代理 env（如 Clash socks5:// ALL_PROXY），
+  // 导致访问 HTTP 接口（如 /v5/login_by_token）时触发 ERR_ASSERTION；这里显式剥离全部 6 个宿主代理 env，
+  // 只把 Claudio 的 KUGOU_PROXY 抄进 KUGOU_API_PROXY（未配时保留上游自带的 KUGOU_API_PROXY）。
+  const kugouEnv = stripProxyEnv(
+    config.kugouProxy
+      ? { ...childEnv, KUGOU_API_PROXY: config.kugouProxy }
+      : { ...childEnv },
+  );
   if (config.kugouApiPort) kugouEnv.PORT = config.kugouApiPort;
   else delete kugouEnv.PORT;
   const children = [];
@@ -260,15 +271,12 @@ export async function startDev({
     } else if (pathExists(config.qqApiDir)) {
       // QQMusicApi 底层 niquests 会拾取宿主代理 env（Clash socks5）走 SOCKS，
       // 缺依赖报错、走代理还易触发腾讯风控。双保险：spawn env 里显式剥掉。
-      const qqEnv = {
+      const qqEnv = stripProxyEnv({
         ...childEnv,
         PORT: config.qqApiPort,
         QQ_API_DIR: config.qqApiDir,
         PYTHONDONTWRITEBYTECODE: '1',
-      };
-      for (const k of ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy']) {
-        delete qqEnv[k];
-      }
+      });
       const qqChild = spawnChild({
         ...config.qq,
         env: qqEnv,

@@ -16,6 +16,7 @@ import {
   sanitizeNeteaseCookie,
 } from '../netease-login.js';
 import { serializeCookie } from '../kugou-cookie.js';
+import { readRenewFailure } from '../renew-status.js';
 
 const SCORE_THRESHOLD = 60;
 
@@ -179,12 +180,15 @@ export class NeteaseProvider extends MusicProvider {
         userId: null,
         account: null,
         ...emptyAge,
+        lastRenewError: null,
+        lastRenewFailedAt: null,
         detail: 'not configured',
       };
     }
     const storedUserCookie = String(dbApi.getPref?.(NETEASE_COOKIE_PREF) || process.env.NETEASE_COOKIE || '').trim();
     const hadUserCookie = hasMusicU(storedUserCookie);
     const refreshedAt = Number(dbApi.getPref?.(NETEASE_REFRESHED_AT_PREF)) || 0;
+    const renewStatus = readRenewFailure('netease', { db: dbApi });
     try {
       const cookie = await this.ensureCookie();
       const res = await this._client(3_500).get('/login/status', {
@@ -211,6 +215,7 @@ export class NeteaseProvider extends MusicProvider {
           account,
           ...(nickname ? { nickname } : {}),
           ...age,
+          ...renewStatus,
           detail: `logged in (${nickname || userId}${ageSuffix})`,
         };
       }
@@ -225,6 +230,7 @@ export class NeteaseProvider extends MusicProvider {
           userId: null,
           account: null,
           ...age,
+          ...renewStatus,
           detail: 'cookie expired · 已降级匿名会话（请重扫码）',
         };
       }
@@ -236,6 +242,7 @@ export class NeteaseProvider extends MusicProvider {
         userId: null,
         account: null,
         ...emptyAge,
+        ...renewStatus,
         detail: cookie ? 'anonymous cookie ready' : 'online (upstream anonymous)',
       };
     } catch (err) {
@@ -246,6 +253,7 @@ export class NeteaseProvider extends MusicProvider {
         userId: null,
         account: null,
         ...emptyAge,
+        ...renewStatus,
         detail: err.code === 'ECONNREFUSED' ? 'netease api not running' : err.message,
       };
     }

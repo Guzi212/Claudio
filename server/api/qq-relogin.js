@@ -9,6 +9,7 @@ import {
   REFRESHED_AT_PREF,
   MUSICID_PREF,
 } from '../services/qq-login.js';
+import { clearRenewFailure } from '../services/renew-status.js';
 
 function wrapApiError(err, base) {
   if (err?.code === 'ECONNREFUSED') {
@@ -66,6 +67,7 @@ export async function checkQQRelogin(key, { httpGet = defaultGet, db = dbApi, no
     if (data.musicid) {
       db.setPref(MUSICID_PREF, String(data.musicid));
     }
+    clearRenewFailure('qq', { db });
     return {
       ...data,
       savedCookie: true,

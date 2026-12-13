@@ -6,6 +6,7 @@ import { DEFAULT_KUGOU_API_BASE } from '../kugou-api-base.js';
 import { checkProvidersHealth } from '../services/music.js';
 import { parseCookie } from '../services/kugou-cookie.js';
 import { REFRESHED_AT_PREF as KUGOU_REFRESHED_AT_PREF } from '../services/kugou-login.js';
+import { readRenewFailure } from '../services/renew-status.js';
 import { resolveWebhookSecret } from './host-ask.js';
 
 const KUGOU_BASE = process.env.KUGOU_API_BASE || DEFAULT_KUGOU_API_BASE;
@@ -31,6 +32,7 @@ async function checkKugou(now = Date.now()) {
   const cookie = dbApi.getPref('kugou_cookie') || process.env.KUGOU_COOKIE || '';
   const refreshedAt = Number(dbApi.getPref(KUGOU_REFRESHED_AT_PREF)) || 0;
   const age = credentialAgeFields(refreshedAt, now);
+  const renewStatus = readRenewFailure('kugou', { db: dbApi });
   if (!cookie) {
     return {
       ok: false,
@@ -38,6 +40,7 @@ async function checkKugou(now = Date.now()) {
       userid: null,
       account: null,
       ...credentialAgeFields(0, now),
+      ...renewStatus,
       detail: 'cookie missing',
     };
   }
@@ -67,6 +70,7 @@ async function checkKugou(now = Date.now()) {
         userid,
         account,
         ...age,
+        ...renewStatus,
         detail: nickname
           ? `token valid (${nickname}${isVip ? ' · VIP' : ''}${ageSuffix})`
           : `token valid${userid ? ` (${userid})` : ''}${ageSuffix}`,
@@ -80,6 +84,7 @@ async function checkKugou(now = Date.now()) {
       userid: cookieUserid,
       account: cookieUserid,
       ...age,
+      ...renewStatus,
       detail: `token expired (error_code=${d?.error_code ?? '?'})`,
     };
   } catch (err) {
@@ -89,6 +94,7 @@ async function checkKugou(now = Date.now()) {
       userid: cookieUserid,
       account: cookieUserid,
       ...age,
+      ...renewStatus,
     };
     if (err.code === 'ECONNREFUSED') return { ...baseFail, detail: 'kugou api not running' };
     const code = err.response?.data?.error_code;

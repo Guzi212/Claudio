@@ -6,6 +6,7 @@ import 'dotenv/config';
 import { dbApi } from '../db.js';
 import { axiosProxyOptions } from '../outbound-proxy.js';
 import { cookieMapFromSetCookie, serializeCookie } from './kugou-cookie.js';
+import { clearRenewFailure, recordRenewFailure } from './renew-status.js';
 
 const QR_KEY_PATH     = '/login/qr/key';
 const QR_CREATE_PATH  = '/login/qr/create';
@@ -207,6 +208,7 @@ export async function checkQrLogin(key, { httpGet = httpGetFull, db = dbApi, now
       const finalCookie = serializeCookie(cookieMap);
       db.setPref(COOKIE_PREF, finalCookie);
       db.setPref(REFRESHED_AT_PREF, String(now));
+      clearRenewFailure('netease', { db });
       return {
         status: 4,
         code: 803,
@@ -274,6 +276,7 @@ export async function renewToken(cookie, { httpGet = httpGetFull, db = dbApi, no
   const str = serializeCookie(next);
   db.setPref(COOKIE_PREF, str);
   db.setPref(REFRESHED_AT_PREF, String(now));
+  clearRenewFailure('netease', { db });
   return { ok: true, cookie: str };
 }
 
@@ -289,6 +292,8 @@ async function maybeRenew(cookie, { httpGet, db, now }) {
   if (r.ok) {
     const hours = Math.round(refreshIntervalMs() / 3_600_000);
     console.log(`[netease-login] 会话已续期（低频，约每 ${hours}h 一次）`);
+  } else {
+    recordRenewFailure('netease', r.reason, { db, now });
   }
   return r;
 }
@@ -318,6 +323,9 @@ export async function ensureLogin({
     if (renewed.ok && await isAlive(renewed.cookie, { httpGet })) {
       console.log('[netease-login] OK · 旧 cookie 已通过 /login/refresh 续期');
       return { ok: true, source: 'renewed' };
+    }
+    if (!renewed.ok) {
+      recordRenewFailure('netease', renewed.reason, { db, now });
     }
     console.warn('[netease-login] state.db 登录态已失效且续期未成功：', renewed.reason);
   }
@@ -352,6 +360,7 @@ export async function runRefreshTick({
   if (r.ok) {
     log(`[netease-login] 巡检：会话已续期${alive ? '' : '（续期前已失效）'}`);
   } else {
+    recordRenewFailure('netease', r.reason, { db, now });
     log('[netease-login] 巡检：续期未成功 ·', r.reason);
   }
   return r;
