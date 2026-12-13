@@ -158,6 +158,9 @@ describe('desktop process supervisor', () => {
         HTTP_PROXY: 'http://127.0.0.1:7897',
         HTTPS_PROXY: 'http://127.0.0.1:7897',
         ALL_PROXY: 'socks5://127.0.0.1:7897',
+        http_proxy: 'http://127.0.0.1:7897',
+        https_proxy: 'http://127.0.0.1:7897',
+        all_proxy: 'socks5://127.0.0.1:7897',
         ELECTRON_RUN_AS_NODE: '1',
       },
       existsSyncImpl: () => true,
@@ -181,6 +184,12 @@ describe('desktop process supervisor', () => {
 
     const kugouCall = spawned.find(c => c.opts.env.PORT === '33400');
     expect(kugouCall.opts.env.KUGOU_API_PROXY).toBe('http://127.0.0.1:7897');
+    expect(kugouCall.opts.env.HTTP_PROXY).toBeUndefined();
+    expect(kugouCall.opts.env.HTTPS_PROXY).toBeUndefined();
+    expect(kugouCall.opts.env.ALL_PROXY).toBeUndefined();
+    expect(kugouCall.opts.env.http_proxy).toBeUndefined();
+    expect(kugouCall.opts.env.https_proxy).toBeUndefined();
+    expect(kugouCall.opts.env.all_proxy).toBeUndefined();
     expect(kugouCall.opts.env.ELECTRON_RUN_AS_NODE).toBeUndefined();
 
     const neteaseCall = spawned.find(c => c.opts.env.PORT === '33401');

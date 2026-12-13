@@ -192,6 +192,32 @@ describe('netease 低频续期与无凭证降级', () => {
     expect(db._store.get(REFRESHED_AT_PREF)).toBe(String(now));
   });
 
+  it('runRefreshTick：续期失败记录脱敏错误与时间，扫码重登后自动清空', async () => {
+    const now = 1_760_000_000_000;
+    const db = fakeDb({
+      [COOKIE_PREF]: 'MUSIC_U=OLD_U;__csrf=OLD_C',
+      [REFRESHED_AT_PREF]: String(now - 25 * HOUR),
+    });
+    const failHttp = fakeGet({
+      '/login/refresh': () => {
+        throw new Error('502 MUSIC_U=NE_TOK_1 failed');
+      },
+    });
+
+    const failOut = await runRefreshTick({ db, httpGet: failHttp, isAlive: async () => true, log: () => {}, now });
+    expect(failOut.ok).toBe(false);
+    expect(db._store.get('netease_last_renew_error')).not.toContain('NE_TOK_1');
+    expect(db._store.get('netease_last_renew_error')).toContain('[redacted]');
+    expect(db._store.get('netease_last_renew_failed_at')).toBe(String(now));
+
+    const qrHttp = fakeGet({
+      '/login/qr/check': () => ({ data: { code: 803, cookie: 'MUSIC_U=FRESH_U' }, cookies: {} }),
+    });
+    await checkQrLogin('K2', { httpGet: qrHttp, db, now: now + 1000 });
+    expect(db._store.get('netease_last_renew_error')).toBeUndefined();
+    expect(db._store.get('netease_last_renew_failed_at')).toBeUndefined();
+  });
+
   it('ensureLogin：无凭证时静默降级为 anonymous，不阻断启动；旧凭证失效时尝试 /login/refresh 自愈', async () => {
     const httpGet = vi.fn();
     const anonOut = await ensureLogin({ db: fakeDb(), httpGet, isAlive: async () => false });

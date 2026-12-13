@@ -183,6 +183,40 @@ describe('QQ 低频续期与防风控保护', () => {
     expect(db._store.get(MUSICID_PREF)).toBe('99999');
   });
 
+  it('runRefreshTick 续期失败记录脱敏错误与时间，扫码重登成功后清空', async () => {
+    const now = 1_760_000_000_000;
+    const db = fakeDb({ [REFRESHED_AT_PREF]: String(now - 26 * HOUR) });
+    const httpGet = vi.fn(async () => ({
+      ok: true,
+      loggedIn: true,
+      musicid: 99999,
+      canRefresh: true,
+      credentialAgeMs: 26 * HOUR,
+      expired: false,
+    }));
+    const httpPost = vi.fn(async () => ({
+      ok: false,
+      reason: 'musickey=QQ_SECRET_1 expired',
+    }));
+
+    const failOut = await runRefreshTick({ db, httpGet, httpPost, log: () => {}, now });
+    expect(failOut.ok).toBe(false);
+    expect(db._store.get('qq_last_renew_error')).not.toContain('QQ_SECRET_1');
+    expect(db._store.get('qq_last_renew_error')).toContain('[redacted]');
+    expect(db._store.get('qq_last_renew_failed_at')).toBe(String(now));
+
+    const qrGet = vi.fn(async () => ({
+      ok: true,
+      status: 4,
+      statusText: '成功',
+      loggedIn: true,
+      musicid: 99999,
+    }));
+    await checkQQRelogin('k-reset', { httpGet: qrGet, db, now: now + 1000 });
+    expect(db._store.get('qq_last_renew_error')).toBe('');
+    expect(db._store.get('qq_last_renew_failed_at')).toBe('');
+  });
+
   it('ensureLogin：未登录时静默降级 unauthenticated；过期时自动触发低频续期', async () => {
     const unauth = await ensureLogin({
       db: fakeDb(),

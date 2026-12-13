@@ -203,6 +203,28 @@ describe('runRefreshTick', () => {
     expect(httpGet).toHaveBeenCalledTimes(1);
     expect(db._store.get(COOKIE_PREF)).toContain('token=NEW');
   });
+
+  it('续期失败 → 脱敏记录 last_renew_error 与 failed_at；后续续期成功自动清空', async () => {
+    const now = 1_700_000_000_000;
+    const db = fakeDb({ [COOKIE_PREF]: 'token=OLD; userid=1', [REFRESHED_AT_PREF]: String(now - 25 * HOUR) });
+    const failGet = vi.fn(async () => {
+      throw new Error('502 ERR_ASSERTION cookie=token=SECRET_KG;userid=1');
+    });
+
+    const failOut = await runRefreshTick({ db, httpGet: failGet, isAlive: async () => true, log: () => {}, now });
+    expect(failOut.ok).toBe(false);
+    const savedErr = db._store.get('kugou_last_renew_error');
+    expect(savedErr).toContain('ERR_ASSERTION');
+    expect(savedErr).not.toContain('SECRET_KG');
+    expect(savedErr).toContain('[redacted]');
+    expect(db._store.get('kugou_last_renew_failed_at')).toBe(String(now));
+
+    const okGet = vi.fn(async () => ({ data: { data: { token: 'NEW_OK' } }, cookies: {} }));
+    const okOut = await renewToken('token=OLD; userid=1', { httpGet: okGet, db, now: now + 60_000 });
+    expect(okOut.ok).toBe(true);
+    expect(db._store.get('kugou_last_renew_error')).toBe('');
+    expect(db._store.get('kugou_last_renew_failed_at')).toBe('');
+  });
 });
 
 describe('ensureLogin', () => {

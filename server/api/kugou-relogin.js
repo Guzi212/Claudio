@@ -14,6 +14,7 @@ import 'dotenv/config';
 import { dbApi } from '../db.js';
 import { mergeCookieMap, serializeCookie, pickIdentity } from '../services/kugou-cookie.js';
 import { ensureDfid, COOKIE_PREF, REFRESHED_AT_PREF } from '../services/kugou-login.js';
+import { clearRenewFailure } from '../services/renew-status.js';
 import { axiosProxyOptions } from '../outbound-proxy.js';
 import { DEFAULT_KUGOU_API_BASE } from '../kugou-api-base.js';
 
@@ -61,6 +62,7 @@ async function persistSession({ token, userid, extra = {}, httpGet, db }) {
   const finalCookie = withDfid || base;
   db.setPref(COOKIE_PREF, finalCookie);
   db.setPref(REFRESHED_AT_PREF, String(Date.now()));
+  clearRenewFailure('kugou', { db });
   return finalCookie;
 }
 

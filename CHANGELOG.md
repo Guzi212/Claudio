@@ -2,6 +2,7 @@
 
 ## 未发布
 
+- **修复酷狗自动续期代理冲突并暴露三源续期失败诊断字段**：`scripts/dev.js` 与 `desktop/supervisor.cjs` 拉起 `KuGouMusicApi` 时显式剥离宿主 `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY`（含小写变体），保留显式 `KUGOU_PROXY` → `KUGOU_API_PROXY` 转发，消除 `ALL_PROXY=socks5://` 触发 HTTP 续期接口 `/login/token` `ERR_ASSERTION` 502 的根因；酷狗、网易云与 QQ 登录续期失败时在 `state.db` 持久化脱敏错误原因与时间戳，并通过 `GET /api/health/integrations` 统一暴露 `lastRenewError` / `lastRenewFailedAt` 字段。
 - **修复手机端切后台/锁屏等待推歌丢包并增加等待期保活与重连自动补发**：服务端新增按 `targetClientId` 隔离的短时离线信箱（默认 15 分钟 TTL、单端容量上限、队列替换自动去重取最新与连续追加合并），定向调用 `/api/queue/external`、`/api/control`、`/api/host/reply` 时目标端不在线自动暂存并返回兼容的 `delivered: 0` + `queued` / `pending` 状态，该客户端重连 `identify` 后自动按序补发并清空缓存，同时 WS 心跳主动回收半开僵死连接；手机端 PWA 在点歌发送手势帧内启动轻量无声 PCM 保活（不打断已播曲目、不污染媒体控制中心、收到新歌无缝交棒、收到文字回复/失败/超时自动释放），`clientId` 改存单标签页 `sessionStorage` 防后台重载丢失，切回前台时立即探活/重连并防止桌面 `/api/now` 覆盖手机补发歌单。
 - **修复手机端播完一首后切下一首暂停卡住及锁屏播控失效**：当前曲目加载/播放及临近结尾时提前预取下一首可播直链（远程端默认预取轻量 128k 且 `sync=0` 不污染桌面队列），`playIndex` 命中缓存时走同步快路径，在 `ended` 同一调用栈内复用原 `<audio>` 换 `src` 并直接调用 `audio.play()`，避免异步取链导致移动端锁屏/后台被系统挂起或拦截自动连播；队内自然播完的 `pause(ended=true)` 不再抢先翻成暂停态或向系统锁屏闪报 `paused`；修复 `installMediaSession` 忽略自定义 `postControl` 的缺陷，使手机独立模式下锁屏与耳机按键控制本机而非误控桌面，且不被桌面状态广播覆盖锁屏元数据与播放状态。
 - **修复桌面端自启漏拉网易云/QQ 上游、状态栏离在线冲突与队尾展示**：桌面端 `desktop/main.cjs` 启动前自动读取 `.env`，`desktop/supervisor.cjs` 并行拉起/复用酷狗、网易云、QQ 三个本机音源服务（QQ 自动剥离宿主代理环境变量）后再启动 Claudio 主服务，解决桌面端拉起后网易云曲目无法取链的问题；桌面壳快捷键/托盘控制不再把电台主持人身份覆写为 `Desktop Shell`；顶部与底部状态栏同步响应 WebSocket 断连状态且窗口重新聚焦时立刻重连；切歌时先更新「接下来」队列并在队尾启用续播池时提示待续播状态。

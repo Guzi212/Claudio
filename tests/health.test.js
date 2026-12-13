@@ -333,4 +333,53 @@ describe('mountHealthRoute', () => {
       vi.unstubAllEnvs();
     }
   });
+
+  it('三源统一暴露 lastRenewError 与 lastRenewFailedAt：默认 null，写入脱敏失败态后正确透出', async () => {
+    const now = Date.now();
+    process.env.NETEASE_API_BASE = 'http://127.0.0.1:33401';
+    process.env.QQ_API_BASE = 'http://127.0.0.1:33402';
+
+    mockExec.mockImplementation((cmd, opts, cb) => cb(new Error('not installed')));
+    mockAxiosGet.mockImplementation(async url => {
+      if (url.includes('/user/detail')) return { data: { status: 1, data: { userid: '10086' } } };
+      if (url.includes('/login/status')) return { data: { data: { code: 200, account: { anonimousUser: true } } } };
+      if (url.includes('/health')) return { data: { ok: true, loggedIn: false, musicid: 0 } };
+      return { data: {} };
+    });
+
+    const { mountHealthRoute } = await import('../server/api/health.js');
+    const app = mockApp();
+    mountHealthRoute(app);
+
+    const rEmpty = mockRes();
+    await app.routes['GET /api/health/integrations']({}, rEmpty);
+    for (const p of ['kugou', 'netease', 'qq']) {
+      expect(rEmpty.body[p].lastRenewError).toBeNull();
+      expect(rEmpty.body[p].lastRenewFailedAt).toBeNull();
+    }
+
+    prefMem.set('kugou_cookie', 'token=KG_TOK_HIDE;userid=10086');
+    prefMem.set('kugou_last_renew_error', '502 ERR_ASSERTION actual:socks5');
+    prefMem.set('kugou_last_renew_failed_at', String(now - 60_000));
+    prefMem.set('netease_last_renew_error', 'refresh failed');
+    prefMem.set('netease_last_renew_failed_at', String(now - 120_000));
+    prefMem.set('qq_last_renew_error', 'musickey expired');
+    prefMem.set('qq_last_renew_failed_at', String(now - 180_000));
+
+    const rFailed = mockRes();
+    await app.routes['GET /api/health/integrations']({}, rFailed);
+    expect(rFailed.body.kugou).toMatchObject({
+      lastRenewError: '502 ERR_ASSERTION actual:socks5',
+      lastRenewFailedAt: now - 60_000,
+    });
+    expect(rFailed.body.netease).toMatchObject({
+      lastRenewError: 'refresh failed',
+      lastRenewFailedAt: now - 120_000,
+    });
+    expect(rFailed.body.qq).toMatchObject({
+      lastRenewError: 'musickey expired',
+      lastRenewFailedAt: now - 180_000,
+    });
+    expect(JSON.stringify(rFailed.body)).not.toContain('KG_TOK_HIDE');
+  });
 });

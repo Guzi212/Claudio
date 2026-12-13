@@ -10,6 +10,7 @@ import {
   hasDfid,
 } from './kugou-cookie.js';
 import { DEFAULT_KUGOU_API_BASE } from '../kugou-api-base.js';
+import { clearRenewFailure, recordRenewFailure } from './renew-status.js';
 
 const BASE = process.env.KUGOU_API_BASE || DEFAULT_KUGOU_API_BASE;
 
@@ -176,6 +177,7 @@ export async function renewToken(cookie, { httpGet = httpGetFull, db = dbApi, no
   const str = serializeCookie(next);
   db.setPref(COOKIE_PREF, str);
   db.setPref(REFRESHED_AT_PREF, String(now));
+  clearRenewFailure('kugou', { db });
   return { ok: true, cookie: str };
 }
 
@@ -192,6 +194,8 @@ async function maybeRenew(cookie, { httpGet, db, now }) {
   if (r.ok) {
     const hours = Math.round(refreshIntervalMs() / 3_600_000);
     console.log(`[kugou-login] token 已续期（低频，约每 ${hours}h 一次）`);
+  } else {
+    recordRenewFailure('kugou', r.reason, { db, now });
   }
   return r;
 }
@@ -202,6 +206,7 @@ async function adoptFreshCookie(cookie, { httpGet, db, now }) {
   const finalCookie = withDfid || cookie;
   db.setPref(COOKIE_PREF, finalCookie);
   db.setPref(REFRESHED_AT_PREF, String(now));
+  clearRenewFailure('kugou', { db });
   return finalCookie;
 }
 
@@ -263,6 +268,9 @@ export async function ensureLogin({ db = dbApi, httpGet = httpGetFull, isAlive =
       await ensureDfid(renewed.cookie, { httpGet, db });
       return { ok: true, source: 'renewed' };
     }
+    if (!renewed.ok) {
+      recordRenewFailure('kugou', renewed.reason, { db, now });
+    }
     console.warn('[kugou-login] 续期未成功：', renewed.reason);
   }
 
@@ -296,6 +304,7 @@ export async function runRefreshTick({ db = dbApi, httpGet = httpGetFull, isAliv
   if (r.ok) {
     log(`[kugou-login] 巡检：token 已续期${alive ? '' : '（续期前已失效）'}`);
   } else {
+    recordRenewFailure('kugou', r.reason, { db, now });
     log('[kugou-login] 巡检：续期未成功 ·', r.reason);
   }
   return r;
