@@ -157,6 +157,24 @@ export function createStreamRegistry() {
     return matched;
   }
 
+  function clientInfoForId(clientId) {
+    const id = typeof clientId === 'string' ? clientId.trim() : '';
+    if (!id) return null;
+    let latest = null;
+    for (const entry of entries.values()) {
+      if (entry.clientId === id && (!latest || entry.seq > latest.seq)) {
+        latest = entry;
+      }
+    }
+    if (!latest || !latest.identified) return null;
+    return {
+      clientId: latest.clientId,
+      kind: latest.kind,
+      standalone: Boolean(latest.standalone),
+      claimed: Boolean(latest.claimed),
+    };
+  }
+
   function snapshot() {
     const current = electEntry();
     return {
@@ -181,6 +199,7 @@ export function createStreamRegistry() {
     canReportState,
     getClient: ws => entries.get(ws) || null,
     clientsForId,
+    clientInfoForId,
     size: () => entries.size,
     clients: () => entries.keys(),
     snapshot,

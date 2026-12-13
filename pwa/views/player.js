@@ -28,7 +28,7 @@ import {
 import { readLocalVolume, writeLocalVolume } from '../volume-memory.js';
 import { getClientId, readStandaloneDirectState, writeStandaloneDirectState } from '../client-id.js';
 import { wantsPlaybackHere, requestPlaybackHere } from '../leader-claim.js';
-import { detectStandaloneMobile } from '../mobile-mode.js';
+import { detectStandaloneMobile, detectClientKind, detectClientOrigin } from '../mobile-mode.js';
 import { hostSprite, PIXEL_HOST_SPRITES, readPixelHostEnabled } from '../host-mood.js';
 import { SILENT_UNLOCK_WAV, isPlaceholderAudioSrc, createWaitKeepalive } from '../wait-keepalive.js';
 
@@ -2123,6 +2123,8 @@ function bindHostAskForm() {
         body: JSON.stringify({
           message,
           clientId: getClientId(),
+          clientKind: detectClientKind(),
+          clientOrigin: detectClientOrigin(),
           standalone: state.standalone,
           nowPlaying: cur ? { title: cur.title || '', artist: cur.artist || '' } : null,
         }),
@@ -2251,6 +2253,8 @@ export function applyExternalQueue({ mode, tracks, say, reason, queuedAt: at, ag
     setHostAskPending(false);
     if (typeof autoContinue === 'boolean') state.standaloneAutoContinue = autoContinue;
     if (typeof loop === 'boolean') state.standaloneLoop = loop;
+  } else if (!state.standalone && !targetClientId && hostAskPending) {
+    setHostAskPending(false);
   }
   if (agentName || agentId) {
     activeAgent = { id: agentId || null, name: agentName || agentId || null };
@@ -2380,7 +2384,8 @@ export function applyClientControl(evt = {}) {
 export function applyHostReply(evt = {}) {
   if (!evt || !evt.text) return;
   if (evt.targetClientId && evt.targetClientId !== getClientId()) return;
-  if (evt.targetClientId === getClientId() || state.standalone) {
+  if (state.standalone && !evt.targetClientId) return;
+  if (evt.targetClientId === getClientId()) {
     markStandaloneDirectSession();
     // 已有在途自动起播任务（如 [external-queue, host-reply] 连发且首曲正在异步取链）时不提前掐断保活，
     // 交由 bindAndStartTrack 无缝交棒或 playIndex 失败分支兜底释放。

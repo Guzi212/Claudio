@@ -396,7 +396,12 @@ export function createApp(options = {}) {
   mountTestRoutes(app);
   mountPlaylistRoutes(app, { runtime, broadcast });
   mountExternalQueueRoutes(app, { runtime, broadcast, sendToClient, db, ...externalQueueDeps });
-  mountHostAskRoutes(app, { broadcast, sendToClient, ...(options.hostAsk || {}) });
+  mountHostAskRoutes(app, {
+    broadcast,
+    sendToClient,
+    getClientInfo: clientId => wsClients.clientInfoForId(clientId),
+    ...(options.hostAsk || {}),
+  });
   mountContinuePoolRoutes(app, { runtime, broadcast, sendToClient, db, ...continuePoolDeps });
   mountKugouImportApiRoute(app, { rootDir });
   mountUnmatchedRoute(app, { db });

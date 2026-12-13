@@ -15,3 +15,14 @@ export function detectStandaloneMobile(win = globalThis.window) {
   } catch { /* ignore */ }
   return false;
 }
+
+export function detectClientKind(win = globalThis.window) {
+  return win?.claudioDesktop?.isDesktop ? 'electron' : 'pwa';
+}
+
+export function detectClientOrigin(win = globalThis.window) {
+  if (!win) return 'unknown';
+  if (win?.claudioDesktop?.isDesktop) return 'desktop';
+  if (detectStandaloneMobile(win)) return 'mobile';
+  return 'web';
+}
