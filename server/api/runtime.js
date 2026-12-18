@@ -65,6 +65,7 @@ export function mountRuntimeRoutes(app, { runtime, broadcast, db, random, status
         continued: false,
         tracks: [],
         reason: result.reason || 'storage_error',
+        ...(result.poolScope ? { poolScope: result.poolScope } : {}),
         error: '续播池进度保存失败，请稍后重试',
         continuePool: result.continuePool,
       });
@@ -76,6 +77,7 @@ export function mountRuntimeRoutes(app, { runtime, broadcast, db, random, status
       continued: result.continued,
       tracks: result.tracks,
       ...(result.reason ? { reason: result.reason } : {}),
+      ...(result.poolScope ? { poolScope: result.poolScope } : {}),
       continuePool: result.continuePool,
     });
   });

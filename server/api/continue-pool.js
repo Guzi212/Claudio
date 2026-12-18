@@ -110,6 +110,11 @@ export function mountContinuePoolRoutes(app, deps = {}) {
           targetClientId,
           continuePool: view,
         }));
+        if (delivery.ok === false) {
+          setClientContinuePool(getRuntime(), targetClientId, saved.prevPool ?? null, { db });
+          res.status(delivery.busy ? 503 : 500).json({ ok: false, error: '设置续播池失败，原续播池保留' });
+          return;
+        }
         res.json({
           ok: true,
           targetClientId,
@@ -140,7 +145,18 @@ export function mountContinuePoolRoutes(app, deps = {}) {
         res.status(removed.busy ? 503 : 500).json({ ok: false, targetClientId, error: '删除续播池失败，原续播池保留' });
         return;
       }
-      sendToClient(targetClientId, { type: 'continue-pool', targetClientId, continuePool: null });
+      const delivery = normalizeClientDelivery(sendToClient(targetClientId, {
+        type: 'continue-pool',
+        targetClientId,
+        continuePool: null,
+      }));
+      if (delivery.ok === false) {
+        if (removed.prevPool) {
+          setClientContinuePool(getRuntime(), targetClientId, removed.prevPool, { db });
+        }
+        res.status(delivery.busy ? 503 : 500).json({ ok: false, targetClientId, error: '删除续播池失败，原续播池保留' });
+        return;
+      }
       res.json({ ok: true, targetClientId, continuePool: null });
       return;
     }

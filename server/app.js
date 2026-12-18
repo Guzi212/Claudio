@@ -24,7 +24,7 @@ import {
 import { applyProgress, readSavedScene } from './playback-control.js';
 import { createStreamRegistry, leaderBroadcast, progressBroadcast } from './runtime-events.js';
 import { createClientInbox } from './client-inbox.js';
-import { hydrateClientContinuePools, readContinuePool } from './continue-pool.js';
+import { continuePoolViewForClient, hydrateClientContinuePools, readContinuePool } from './continue-pool.js';
 import { mountContinuePoolRoutes } from './api/continue-pool.js';
 import { mountRuntimeRoutes } from './api/runtime.js';
 import { readSavedVolume, hasSavedVolume, createVolumeSaver } from './volume-store.js';
@@ -327,8 +327,14 @@ export function createApp(options = {}) {
         scheduleRequeueFront(clientId, events.slice(i));
         break;
       }
+      const evt = events[i]?.type === 'continue-pool' && events[i].targetClientId === clientId
+        ? {
+            ...events[i],
+            continuePool: continuePoolViewForClient(runtime, clientId, { db }),
+          }
+        : events[i];
       try {
-        ws.send(JSON.stringify(events[i]));
+        ws.send(JSON.stringify(evt));
         flushed += 1;
       } catch {
         scheduleRequeueFront(clientId, events.slice(i));

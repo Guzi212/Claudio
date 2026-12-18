@@ -1374,6 +1374,126 @@ describe('服务端重启后 SQLite 离线暂存补发与独立端续播池恢�
     expect(p5.body).toMatchObject({ continued: false, tracks: [], reason: 'pool_exhausted' });
     await srv4.stop();
   });
+
+  it('P2：离线专属池变更通知写 client_inbox 失败时事务回滚专属池；补发前按当前权威池校正元数据', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'claudio-r2-p2-'));
+    tmpDirs.push(tmpDir);
+    const dbPath = path.join(tmpDir, 'state.db');
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    try {
+      const srv1 = await startSqliteServer(tmpDir, dbPath);
+      const putOne = await reqJson(`${srv1.baseUrl}/api/continue-pool`, 'PUT', {
+        targetClientId: 'phone-p2-tx',
+        name: 'one',
+        tracks: [{ title: '旧曲一' }],
+      });
+      expect(putOne.status).toBe(200);
+      expect(putOne.body).toMatchObject({ ok: true, queued: true, pending: 1 });
+
+      // 仅对 client_inbox 注入写失败（client_continue_pools 仍可写）
+      srv1.db.raw.exec(`
+        CREATE TRIGGER fail_inbox_insert BEFORE INSERT ON client_inbox
+        BEGIN
+          SELECT RAISE(ABORT, 'simulated inbox write failure');
+        END;
+        CREATE TRIGGER fail_inbox_update BEFORE UPDATE ON client_inbox
+        BEGIN
+          SELECT RAISE(ABORT, 'simulated inbox write failure');
+        END;
+      `);
+
+      const putTwoFail = await reqJson(`${srv1.baseUrl}/api/continue-pool`, 'PUT', {
+        targetClientId: 'phone-p2-tx',
+        name: 'two',
+        tracks: [{ title: '新曲二' }],
+      });
+      expect(putTwoFail.status).toBe(500);
+      expect(putTwoFail.body.ok).toBe(false);
+
+      const getAfterPutFail = await reqJson(`${srv1.baseUrl}/api/continue-pool?targetClientId=phone-p2-tx`, 'GET');
+      expect(getAfterPutFail.body.continuePool).toMatchObject({ name: 'one', size: 1 });
+      expect(getAfterPutFail.body.continuePool.tracks.map(t => t.title)).toEqual(['旧曲一']);
+
+      const delFail = await reqJson(`${srv1.baseUrl}/api/continue-pool?targetClientId=phone-p2-tx`, 'DELETE');
+      expect(delFail.status).toBe(500);
+      expect(delFail.body.ok).toBe(false);
+
+      const getAfterDelFail = await reqJson(`${srv1.baseUrl}/api/continue-pool?targetClientId=phone-p2-tx`, 'GET');
+      expect(getAfterDelFail.body.continuePool).toMatchObject({ name: 'one', size: 1 });
+
+      // 移除故障触发器后重试均成功
+      srv1.db.raw.exec('DROP TRIGGER fail_inbox_insert; DROP TRIGGER fail_inbox_update;');
+      const putTwoOk = await reqJson(`${srv1.baseUrl}/api/continue-pool`, 'PUT', {
+        targetClientId: 'phone-p2-tx',
+        name: 'two',
+        tracks: [{ title: '新曲二' }],
+      });
+      expect(putTwoOk.status).toBe(200);
+      const delOk = await reqJson(`${srv1.baseUrl}/api/continue-pool?targetClientId=phone-p2-tx`, 'DELETE');
+      expect(delOk.status).toBe(200);
+      await srv1.stop();
+
+      // 纵深防御：若 client_inbox 中存在陈旧 continue-pool，重连补发前按当前权威池校正为 null / live-two
+      const futureExp = Date.now() + 600_000;
+      const rawDb = openSqliteTestDb(dbPath);
+      rawDb.raw.prepare(`
+        INSERT INTO client_inbox (client_id, items_json, updated_at, expires_at)
+        VALUES (?, ?, ?, ?)
+        ON CONFLICT(client_id) DO UPDATE SET
+          items_json = excluded.items_json,
+          updated_at = excluded.updated_at,
+          expires_at = excluded.expires_at
+      `).run(
+        'phone-stale-empty',
+        JSON.stringify([{
+          event: { type: 'continue-pool', targetClientId: 'phone-stale-empty', continuePool: { name: 'stale-one', size: 1 } },
+          queuedAt: Date.now(),
+          expiresAt: futureExp,
+        }]),
+        Date.now(),
+        futureExp,
+      );
+      rawDb.close();
+
+      const srv2 = await startSqliteServer(tmpDir, dbPath);
+      const phoneEmpty = await connectWs(srv2.wsUrl);
+      activeCleanups.push(() => phoneEmpty.close());
+      await phoneEmpty.waitFor(m => m.type === 'hello');
+      phoneEmpty.send({ type: 'identify', clientId: 'phone-stale-empty', kind: 'pwa', standalone: true });
+      const correctedEmpty = await phoneEmpty.waitFor(m => m.type === 'continue-pool');
+      expect(correctedEmpty.continuePool).toBeNull();
+      await phoneEmpty.close();
+
+      await reqJson(`${srv2.baseUrl}/api/continue-pool`, 'PUT', {
+        targetClientId: 'phone-stale-live',
+        name: 'live-two',
+        tracks: [{ title: '权威曲' }],
+      });
+      // 手动将信箱里的通知篡改回 stale-one 模拟旧通知残留
+      srv2.db.raw.prepare('UPDATE client_inbox SET items_json = ? WHERE client_id = ?').run(
+        JSON.stringify([{
+          event: { type: 'continue-pool', targetClientId: 'phone-stale-live', continuePool: { name: 'stale-one', size: 1 } },
+          queuedAt: Date.now(),
+          expiresAt: futureExp,
+        }]),
+        'phone-stale-live',
+      );
+      await srv2.stop();
+
+      const srv3 = await startSqliteServer(tmpDir, dbPath);
+      const phoneLive = await connectWs(srv3.wsUrl);
+      activeCleanups.push(() => phoneLive.close());
+      await phoneLive.waitFor(m => m.type === 'hello');
+      phoneLive.send({ type: 'identify', clientId: 'phone-stale-live', kind: 'pwa', standalone: true });
+      const correctedLive = await phoneLive.waitFor(m => m.type === 'continue-pool');
+      expect(correctedLive.continuePool).toMatchObject({ name: 'live-two', size: 1 });
+      await phoneLive.close();
+      await srv3.stop();
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
 });
 
 describe('手机端 PWA 静音保活、Media Session 隔离与 sessionStorage clientId', () => {

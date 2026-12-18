@@ -1,8 +1,12 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { createRequire } from 'node:module';
 import { WebSocket } from 'ws';
 import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
+
+const require = createRequire(import.meta.url);
+const { DatabaseSync } = require('node:sqlite');
 import { createApp } from '../server/app.js';
 import { createClientInbox } from '../server/client-inbox.js';
 import {
@@ -1105,5 +1109,350 @@ describe('player.js 手机独立端队尾自动续播与兜底列表循环行为
     await flushMicrotasks(12);
     expect(h.fetchCalls.some(c => c.url === '/api/runtime/state')).toBe(true);
     expect(h.fetchCalls.some(c => c.url === '/api/runtime/continue')).toBe(false);
+  });
+});
+
+describe('player.js 手机独立端专属续播池跨重启预取保护回归测试', () => {
+  const activeCleanups = [];
+  const tmpDirs = [];
+
+  afterEach(async () => {
+    while (activeCleanups.length) {
+      const fn = activeCleanups.pop();
+      try { await fn(); } catch { /* ignore */ }
+    }
+    while (tmpDirs.length) {
+      fs.rmSync(tmpDirs.pop(), { recursive: true, force: true });
+    }
+  });
+
+  function openSqliteTestDb(dbPath) {
+    const raw = new DatabaseSync(dbPath);
+    raw.exec('PRAGMA journal_mode = WAL');
+    raw.exec(`
+      CREATE TABLE IF NOT EXISTS prefs (key TEXT PRIMARY KEY, value TEXT);
+      CREATE TABLE IF NOT EXISTS plays (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        kugou_id TEXT, title TEXT NOT NULL, artist TEXT NOT NULL,
+        reason TEXT, source TEXT NOT NULL DEFAULT 'claude',
+        quality TEXT NOT NULL DEFAULT 'normal', agent_id TEXT, ts INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS feedback (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        kind TEXT NOT NULL, kugou_id TEXT, title TEXT, artist TEXT, ts INTEGER NOT NULL
+      );
+    `);
+    const getPrefStmt = raw.prepare('SELECT value FROM prefs WHERE key = ?');
+    const setPrefStmt = raw.prepare(
+      'INSERT INTO prefs (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
+    );
+    const delPrefStmt = raw.prepare('DELETE FROM prefs WHERE key = ?');
+    return {
+      raw,
+      getPref: key => getPrefStmt.get(key)?.value ?? null,
+      setPref: (key, value) => setPrefStmt.run(key, value == null ? null : String(value)),
+      delPref: key => delPrefStmt.run(key),
+      addPlay: vi.fn(),
+      addFeedback: vi.fn(),
+      addVolumeObservation: vi.fn(),
+      close: () => raw.close(),
+    };
+  }
+
+  async function startSqliteServer(rootDir, dbPath) {
+    const db = openSqliteTestDb(dbPath);
+    const instance = createApp({
+      db,
+      rootDir,
+      resolveTrack: vi.fn(async want => fakeSong(want.title, want.artist || '周杰伦')),
+      synthesize: vi.fn(async () => null),
+      wsPingIntervalMs: 60_000,
+    });
+    await new Promise(resolve => instance.server.listen(0, '127.0.0.1', resolve));
+    const addr = instance.server.address();
+    const port = typeof addr === 'object' && addr ? addr.port : 0;
+    const baseUrl = `http://127.0.0.1:${port}`;
+    const wsUrl = `ws://127.0.0.1:${port}/stream`;
+
+    let stopped = false;
+    const stop = async () => {
+      if (stopped) return;
+      stopped = true;
+      instance.stopBackground();
+      for (const client of instance.wss.clients) {
+        try { client.terminate(); } catch { /* ignore */ }
+      }
+      await new Promise(res => instance.wss.close(() => res()));
+      await new Promise(res => instance.server.close(() => res()));
+      try { db.close(); } catch { /* ignore */ }
+    };
+    activeCleanups.push(stop);
+
+    return { ...instance, db, baseUrl, wsUrl, stop };
+  }
+
+  async function waitUntil(pred, timeoutMs = 2000) {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (pred()) return;
+      await new Promise(r => setTimeout(r, 10));
+    }
+    throw new Error('waitUntil timed out');
+  }
+
+  it.each([1, 5])('P1（batchSize=%i）：队尾预取专属曲目后服务重启重连收到全局 hello.runtime，不清空预取也不跳过 A', async batchSize => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'claudio-r2-p1-'));
+    tmpDirs.push(tmpDir);
+    const dbPath = path.join(tmpDir, 'state.db');
+    const realFetch = globalThis.fetch;
+
+    const srv1 = await startSqliteServer(tmpDir, dbPath);
+    let activeSrv = srv1;
+
+    const h = await mountPlayerHarness({
+      standalone: true,
+      fetchHandler: async (url, init = {}) => {
+        if (url === '/api/runtime/continue') {
+          return realFetch(`${activeSrv.baseUrl}/api/runtime/continue`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: init.body,
+          });
+        }
+        return undefined;
+      },
+    });
+    activeCleanups.push(h.cleanup);
+
+    const ws1 = await connectWs(srv1.wsUrl);
+    activeCleanups.push(() => ws1.close());
+    await ws1.waitFor(m => m.type === 'hello');
+    ws1.send({ type: 'identify', clientId: h.clientId, kind: 'pwa', standalone: true });
+    await new Promise(r => setTimeout(r, 30));
+
+    // 1. 全局池为空，为手机定向配置专属池 [A, B]
+    const putRes = await realFetch(`${srv1.baseUrl}/api/continue-pool`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        targetClientId: h.clientId,
+        name: '手机专属池',
+        loop: false,
+        shuffle: false,
+        batchSize,
+        tracks: [{ title: 'A' }, { title: 'B' }],
+      }),
+    });
+    expect(putRes.status).toBe(200);
+    const poolEvt = await ws1.waitFor(m => m.type === 'continue-pool' && m.targetClientId === h.clientId);
+    h.player.applyRuntime({ continuePool: poolEvt.continuePool }, { targetClientId: poolEvt.targetClientId });
+
+    // 2. 定向 replace 推送 1 首 Intro 并喂给播放器
+    const eqRes = await realFetch(`${srv1.baseUrl}/api/queue/external`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        targetClientId: h.clientId,
+        mode: 'replace',
+        tracks: [{ title: 'Intro', artist: '歌手0' }],
+      }),
+    });
+    expect(eqRes.status).toBe(200);
+    const eqEvt = await ws1.waitFor(m => m.type === 'external-queue' && m.targetClientId === h.clientId);
+    h.player.applyExternalQueue(eqEvt);
+
+    // 3. 等待 Intro 起播并完成第一次队尾预取（游标推进到 1 或 2）
+    const expectedPrefetchTrack = batchSize === 1 ? 'hash-A' : 'hash-A';
+    await waitUntil(() =>
+      h.fetchCalls.some(c => c.url === '/api/runtime/continue')
+      && h.fetchCalls.some(c => c.url.includes(`hash=${expectedPrefetchTrack}`)),
+    );
+    await flushMicrotasks(8);
+    expect(h.fetchCalls.filter(c => c.url === '/api/runtime/continue')).toHaveLength(1);
+    const expectedCursorAfterPrefetch = batchSize === 1 ? 1 : 2;
+    const midPoolRes = await realFetch(`${srv1.baseUrl}/api/continue-pool?targetClientId=${encodeURIComponent(h.clientId)}`);
+    const midPoolBody = await midPoolRes.json();
+    expect(midPoolBody.continuePool.cursor).toBe(expectedCursorAfterPrefetch);
+    expect(h.audio.paused).toBe(false);
+
+    // 4. 保持播放器页面不变，重启服务并重连 WS，把全局 hello.runtime（continuePool: null）喂给 applyRuntime
+    await ws1.close();
+    await srv1.stop();
+
+    const srv2 = await startSqliteServer(tmpDir, dbPath);
+    activeSrv = srv2;
+    const ws2 = await connectWs(srv2.wsUrl);
+    activeCleanups.push(() => ws2.close());
+    const hello2 = await ws2.waitFor(m => m.type === 'hello');
+    ws2.send({ type: 'identify', clientId: h.clientId, kind: 'pwa', standalone: true });
+    expect(hello2.runtime.continuePool).toBeNull();
+
+    h.player.applyRuntime(hello2.runtime, { origin: hello2.origin });
+    await new Promise(r => setTimeout(r, 40));
+
+    // 重连收到全局 hello 后不得再次调用 /api/runtime/continue，也不得推进服务端游标
+    expect(h.fetchCalls.filter(c => c.url === '/api/runtime/continue')).toHaveLength(1);
+    const afterReconnectRes = await realFetch(`${srv2.baseUrl}/api/continue-pool?targetClientId=${encodeURIComponent(h.clientId)}`);
+    const afterReconnectBody = await afterReconnectRes.json();
+    expect(afterReconnectBody.continuePool.cursor).toBe(expectedCursorAfterPrefetch);
+
+    // 5. Intro 自然结束 → 必须立即播放已预取的 A（绝不能跳过 A 或回放 Intro）
+    triggerAudioEnded(h.audio);
+    expect(h.elements.get('np-title').textContent).toBe('A');
+    expect(h.audio.src).toContain('hash-A');
+
+    if (batchSize === 1) {
+      await waitUntil(() =>
+        h.fetchCalls.filter(c => c.url === '/api/runtime/continue').length === 2
+        && h.fetchCalls.some(c => c.url.includes('hash=hash-B')),
+      );
+      await flushMicrotasks(8);
+    } else {
+      await flushMicrotasks(8);
+      await waitUntil(() => h.fetchCalls.some(c => c.url.includes('hash=hash-B')));
+      await flushMicrotasks(8);
+    }
+
+    // 6. A 播完 → 接着播放 B，两首均按序播完且只播一次
+    triggerAudioEnded(h.audio);
+    expect(h.elements.get('np-title').textContent).toBe('B');
+    expect(h.audio.src).toContain('hash-B');
+  });
+
+  it('P1 边界：仅凭 /api/runtime/continue 的 poolScope=client 也能防全局 hello 覆盖；定向换池/删池生效；沿用全局池响应全局更新', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'claudio-r2-scope-'));
+    tmpDirs.push(tmpDir);
+    const dbPath = path.join(tmpDir, 'state.db');
+    const realFetch = globalThis.fetch;
+
+    const srv = await startSqliteServer(tmpDir, dbPath);
+    const h = await mountPlayerHarness({
+      standalone: true,
+      fetchHandler: async (url, init = {}) => {
+        if (url === '/api/runtime/continue') {
+          return realFetch(`${srv.baseUrl}/api/runtime/continue`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: init.body,
+          });
+        }
+        return undefined;
+      },
+    });
+    activeCleanups.push(h.cleanup);
+
+    // (a) 模拟页面重载未先收到定向 continue-pool WS 事件：服务端已有专属池 [A, B]
+    await realFetch(`${srv.baseUrl}/api/continue-pool`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        targetClientId: h.clientId,
+        name: '专属池1',
+        loop: false,
+        shuffle: false,
+        batchSize: 1,
+        tracks: [{ title: 'A' }, { title: 'B' }],
+      }),
+    });
+
+    h.player.applyExternalQueue({
+      targetClientId: h.clientId,
+      mode: 'replace',
+      tracks: [{ title: 'Intro1', artist: 'S', kugouId: 'h-intro-1', audioUrl: '/api/proxy?u=intro1.mp3', audioQuality: '128' }],
+    });
+    await waitUntil(() =>
+      h.fetchCalls.filter(c => c.url === '/api/runtime/continue').length === 1
+      && h.fetchCalls.some(c => c.url.includes('hash=hash-A')),
+    );
+    await flushMicrotasks(8);
+
+    // 收到全局 hello（含无关桌面池）仍不清空已预取的专属 A
+    h.player.applyRuntime({
+      continuePool: { name: '桌面无关池', size: 3, setAt: 'desktop-other', loop: true, shuffle: false, active: true },
+      queue: [],
+    });
+    await new Promise(r => setTimeout(r, 30));
+    expect(h.fetchCalls.filter(c => c.url === '/api/runtime/continue')).toHaveLength(1);
+
+    // (b) 定向换池为 [X, Y] → 清空旧预取 A 并重新预取 X；Intro1 结束后播放 X
+    const replacePoolRes = await realFetch(`${srv.baseUrl}/api/continue-pool`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        targetClientId: h.clientId,
+        name: '专属池2',
+        loop: false,
+        shuffle: false,
+        batchSize: 1,
+        tracks: [{ title: 'X' }, { title: 'Y' }],
+      }),
+    });
+    const replacePoolBody = await replacePoolRes.json();
+    h.player.applyRuntime({ continuePool: replacePoolBody.continuePool }, { targetClientId: h.clientId });
+    await waitUntil(() =>
+      h.fetchCalls.filter(c => c.url === '/api/runtime/continue').length === 2
+      && h.fetchCalls.some(c => c.url.includes('hash=hash-X')),
+    );
+    await flushMicrotasks(8);
+
+    triggerAudioEnded(h.audio);
+    expect(h.elements.get('np-title').textContent).toBe('X');
+    // X 入列成为队尾并自动预取 Y
+    await waitUntil(() =>
+      h.fetchCalls.filter(c => c.url === '/api/runtime/continue').length === 3
+      && h.fetchCalls.some(c => c.url.includes('hash=hash-Y')),
+    );
+    await flushMicrotasks(8);
+
+    // 此时后端设置全局池 [G1, G2] 并广播全局 continue-pool（无 targetClientId）：专属池活跃中不得清掉 Y
+    const g1Res = await realFetch(`${srv.baseUrl}/api/continue-pool`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: '全局池1',
+        loop: false,
+        shuffle: false,
+        batchSize: 1,
+        tracks: [{ title: 'G1' }, { title: 'G2' }],
+      }),
+    });
+    const g1Body = await g1Res.json();
+    h.player.applyRuntime({ continuePool: g1Body.continuePool });
+    await new Promise(r => setTimeout(r, 30));
+    expect(h.fetchCalls.filter(c => c.url === '/api/runtime/continue')).toHaveLength(3);
+
+    // 定向删除专属池 → 切回 global 作用域，清空专属预取 Y 并改从全局池预取 G1
+    await realFetch(`${srv.baseUrl}/api/continue-pool?targetClientId=${encodeURIComponent(h.clientId)}`, {
+      method: 'DELETE',
+    });
+    h.player.applyRuntime({ continuePool: null }, { targetClientId: h.clientId });
+    await waitUntil(() =>
+      h.fetchCalls.filter(c => c.url === '/api/runtime/continue').length === 4
+      && h.fetchCalls.some(c => c.url.includes('hash=hash-G1')),
+    );
+    await flushMicrotasks(8);
+
+    // (c) 当前处于 global 作用域，全局更换为 [G3, G4] → 清空 G1 并重新预取 G3
+    const g2Res = await realFetch(`${srv.baseUrl}/api/continue-pool`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: '全局池2',
+        loop: false,
+        shuffle: false,
+        batchSize: 1,
+        tracks: [{ title: 'G3' }, { title: 'G4' }],
+      }),
+    });
+    const g2Body = await g2Res.json();
+    h.player.applyRuntime({ continuePool: g2Body.continuePool });
+    await waitUntil(() =>
+      h.fetchCalls.filter(c => c.url === '/api/runtime/continue').length === 5
+      && h.fetchCalls.some(c => c.url.includes('hash=hash-G3')),
+    );
+    await flushMicrotasks(8);
+
+    triggerAudioEnded(h.audio);
+    expect(h.elements.get('np-title').textContent).toBe('G3');
   });
 });

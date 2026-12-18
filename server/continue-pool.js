@@ -363,7 +363,7 @@ export function setClientContinuePool(runtime, clientId, pool, { now = Date.now,
     }
     store.clientPools.delete(id);
     store.clientCursors.delete(id);
-    return { ok: true, pool: null, persisted: dbRes.persisted };
+    return { ok: true, pool: null, prevPool, persisted: dbRes.persisted };
   }
 
   const updatedAt = now();
@@ -400,7 +400,7 @@ export function setClientContinuePool(runtime, clientId, pool, { now = Date.now,
   }
   store.clientPools.set(id, { pool: nextPool, updatedAt });
   store.clientCursors.delete(id);
-  return { ok: true, pool: nextPool, persisted: dbRes.persisted };
+  return { ok: true, pool: nextPool, prevPool, persisted: dbRes.persisted };
 }
 
 export function continuePoolViewForClient(runtime, clientId, { tracks = false, db = null } = {}) {
@@ -423,14 +423,15 @@ export function takeContinueBatchForClient(runtime, clientId, {
   const id = normalizeClientId(clientId);
   const store = getStandaloneStore(runtime);
   if (!id || !store) {
-    return { ok: false, continued: false, tracks: [], reason: 'invalid_client', continuePool: null };
+    return { ok: false, continued: false, tracks: [], reason: 'invalid_client', poolScope: 'none', continuePool: null };
   }
   if (db) hydrateClientContinuePools(runtime, db);
   const dedicated = store.clientPools.get(id)?.pool || null;
   const isDedicated = Boolean(dedicated);
+  const poolScope = isDedicated ? 'client' : 'global';
   const sourcePool = dedicated || runtime?.continuePool || null;
   if (!sourcePool?.tracks?.length) {
-    return { ok: true, continued: false, tracks: [], reason: 'empty_pool', continuePool: null };
+    return { ok: true, continued: false, tracks: [], reason: 'empty_pool', poolScope: 'none', continuePool: null };
   }
 
   const stamp = poolStampFor(sourcePool, isDedicated);
@@ -484,6 +485,7 @@ export function takeContinueBatchForClient(runtime, clientId, {
       continued: false,
       tracks: [],
       reason: 'pool_exhausted',
+      poolScope,
       continuePool: buildPoolView(currentState),
     };
   }
@@ -594,6 +596,7 @@ export function takeContinueBatchForClient(runtime, clientId, {
           continued: false,
           tracks: [],
           reason: 'storage_error',
+          poolScope,
           busy: dbRes.busy,
           error: dbRes.error,
           continuePool: buildPoolView(currentState),
@@ -612,6 +615,7 @@ export function takeContinueBatchForClient(runtime, clientId, {
       continued: false,
       tracks: [],
       reason: 'pool_exhausted',
+      poolScope,
       continuePool: buildPoolView(nextState),
     };
   }
@@ -621,6 +625,7 @@ export function takeContinueBatchForClient(runtime, clientId, {
     continued: true,
     tracks: items,
     reason: '',
+    poolScope,
     continuePool: buildPoolView(nextState),
   };
 }
