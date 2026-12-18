@@ -222,18 +222,6 @@ export function mountExternalQueueRoutes(app, deps = {}) {
 
       // 定向推给指定独立客户端（例如手机独立播放页）：不改写电脑端全局队列与播放状态。
       if (targetClientId) {
-        for (const item of queueItems) {
-          if (item.isTts) continue;
-          db.addPlay({
-            kugouId: item.kugouId,
-            title: item.title,
-            artist: item.artist,
-            reason: reason || null,
-            source: 'bot',
-            quality: 'queued',
-            agentId,
-          });
-        }
         const delivery = normalizeClientDelivery(sendToClient(targetClientId, {
           type: 'external-queue',
           targetClientId,
@@ -248,6 +236,43 @@ export function mountExternalQueueRoutes(app, deps = {}) {
           ...(typeof body.autoContinue === 'boolean' ? { autoContinue: body.autoContinue } : {}),
           ...(typeof body.loop === 'boolean' ? { loop: body.loop } : {}),
         }));
+        if (delivery.ok === false) {
+          res.status(delivery.busy ? 503 : 500).json({
+            ok: false,
+            error: '离线暂存写入失败，请稍后重试',
+            target,
+            say,
+            reason,
+            matched,
+            failed,
+            queue: {
+              mode,
+              added: 0,
+              length: 0,
+              targetClientId,
+              delivered: 0,
+              queued: false,
+              pending: delivery.pending,
+              ok: false,
+            },
+            playlist: null,
+          });
+          return;
+        }
+        for (const item of queueItems) {
+          if (item.isTts) continue;
+          try {
+            db.addPlay({
+              kugouId: item.kugouId,
+              title: item.title,
+              artist: item.artist,
+              reason: reason || null,
+              source: 'bot',
+              quality: 'queued',
+              agentId,
+            });
+          } catch { /* ignore non-critical play log failure */ }
+        }
         delivered = delivery.delivered;
         queueResult = {
           mode,

@@ -31,6 +31,17 @@ function isClosedDbError(err) {
   return /not open|already closed|database.*closed|statement has been finalized/i.test(msg);
 }
 
+export function isBusyDbError(err) {
+  if (!err) return false;
+  const code = Number(err.errcode);
+  if (Number.isInteger(code)) {
+    const primary = code & 0xff;
+    if (primary === 5 || primary === 6) return true;
+  }
+  const msg = String(err?.message || err?.errstr || err || '');
+  return /database is locked|database table is locked|sqlite_busy|sqlite_locked/i.test(msg);
+}
+
 export function normalizeClientDelivery(result) {
   if (typeof result === 'number') {
     const delivered = Number.isFinite(result) && result > 0 ? Math.trunc(result) : 0;
@@ -43,6 +54,16 @@ export function normalizeClientDelivery(result) {
     const pending = Number.isFinite(result.pending) && result.pending > 0
       ? Math.trunc(result.pending)
       : 0;
+    if (result.ok === false) {
+      return {
+        delivered,
+        queued: false,
+        pending,
+        ok: false,
+        ...(result.busy ? { busy: true } : {}),
+        ...(result.error ? { error: result.error } : {}),
+      };
+    }
     return { delivered, queued: Boolean(result.queued), pending };
   }
   return { delivered: 0, queued: false, pending: 0 };
@@ -89,61 +110,119 @@ export function createClientInbox({
   }
 
   const sqlite = resolveSqliteDb(db);
+  let dbClosed = false;
   let stmts = null;
-  if (sqlite) {
+
+  function ensureStmts() {
+    if (!sqlite || dbClosed) return null;
+    if (stmts) return stmts;
+    ensureClientInboxTable(sqlite);
+    stmts = {
+      selectAll: sqlite.prepare(`
+        SELECT client_id, items_json, updated_at, expires_at
+        FROM client_inbox
+        ORDER BY updated_at ASC
+      `),
+      upsert: sqlite.prepare(`
+        INSERT INTO client_inbox (client_id, items_json, updated_at, expires_at)
+        VALUES (?, ?, ?, ?)
+        ON CONFLICT(client_id) DO UPDATE SET
+          items_json = excluded.items_json,
+          updated_at = excluded.updated_at,
+          expires_at = excluded.expires_at
+      `),
+      deleteOne: sqlite.prepare(`DELETE FROM client_inbox WHERE client_id = ?`),
+      deleteExpired: sqlite.prepare(`DELETE FROM client_inbox WHERE expires_at <= ?`),
+    };
+    return stmts;
+  }
+
+  function runDbWrite(fn, { transactional = false } = {}) {
+    if (!sqlite || dbClosed) {
+      return { ok: true, persisted: false, busy: false, error: null };
+    }
+    let s;
     try {
-      ensureClientInboxTable(sqlite);
-      stmts = {
-        selectAll: sqlite.prepare(`
-          SELECT client_id, items_json, updated_at, expires_at
-          FROM client_inbox
-          ORDER BY updated_at ASC
-        `),
-        upsert: sqlite.prepare(`
-          INSERT INTO client_inbox (client_id, items_json, updated_at, expires_at)
-          VALUES (?, ?, ?, ?)
-          ON CONFLICT(client_id) DO UPDATE SET
-            items_json = excluded.items_json,
-            updated_at = excluded.updated_at,
-            expires_at = excluded.expires_at
-        `),
-        deleteOne: sqlite.prepare(`DELETE FROM client_inbox WHERE client_id = ?`),
-        deleteExpired: sqlite.prepare(`DELETE FROM client_inbox WHERE expires_at <= ?`),
-      };
+      s = ensureStmts();
     } catch (err) {
-      stmts = null;
-      if (!isClosedDbError(err)) {
-        console.warn('[client-inbox] sqlite init failed:', err?.message || err);
+      if (isClosedDbError(err)) {
+        dbClosed = true;
+        stmts = null;
+        return { ok: true, persisted: false, busy: false, error: null };
       }
+      console.warn('[client-inbox] sqlite init failed:', err?.message || err);
+      return { ok: false, persisted: false, busy: isBusyDbError(err), error: err };
     }
-  }
-
-  function withDb(fn) {
-    if (!stmts) return;
+    if (!s) {
+      return { ok: true, persisted: false, busy: false, error: null };
+    }
+    let begun = false;
     try {
-      fn();
+      if (transactional) {
+        sqlite.exec('BEGIN IMMEDIATE');
+        begun = true;
+      }
+      fn(s);
+      if (transactional) {
+        sqlite.exec('COMMIT');
+        begun = false;
+      }
+      return { ok: true, persisted: true, busy: false, error: null };
     } catch (err) {
-      if (isClosedDbError(err)) return;
+      if (begun) {
+        try { sqlite.exec('ROLLBACK'); } catch { /* ignore */ }
+      }
+      if (isClosedDbError(err)) {
+        dbClosed = true;
+        stmts = null;
+        return { ok: true, persisted: false, busy: false, error: null };
+      }
       console.warn('[client-inbox] sqlite sync failed:', err?.message || err);
+      return { ok: false, persisted: false, busy: isBusyDbError(err), error: err };
     }
   }
 
-  function persistBucket(id, bucket) {
-    if (!stmts || !bucket?.items?.length) return;
-    const maxExpiresAt = bucket.items.reduce(
+  function maxItemExpiresAt(items) {
+    return items.reduce(
       (max, item) => (Number.isFinite(item.expiresAt) && item.expiresAt > max ? item.expiresAt : max),
       0,
     );
-    withDb(() => {
-      stmts.upsert.run(id, JSON.stringify(bucket.items), bucket.updatedAt, maxExpiresAt);
-    });
   }
 
-  function deleteBucket(id) {
-    if (!stmts) return;
-    withDb(() => {
-      stmts.deleteOne.run(id);
-    });
+  function getAliveItems(id, t) {
+    const bucket = buckets.get(id);
+    if (!bucket) return [];
+    return bucket.items.filter(item => item.expiresAt > t);
+  }
+
+  function planWriteWithEviction(id, nextBucket, t) {
+    const projectedSize = buckets.has(id) ? buckets.size : buckets.size + 1;
+    if (projectedSize <= safeMaxClients) {
+      return { keepTarget: true, evictedIds: [] };
+    }
+    const evictedIds = [];
+    const candidates = [];
+    for (const [otherId, bucket] of buckets) {
+      if (otherId === id) continue;
+      if (!bucket.items.some(item => item.expiresAt > t)) {
+        evictedIds.push(otherId);
+      } else {
+        candidates.push({ id: otherId, updatedAt: bucket.updatedAt });
+      }
+    }
+    candidates.push({ id, updatedAt: nextBucket.updatedAt });
+    if (candidates.length > safeMaxClients) {
+      candidates.sort((a, b) => a.updatedAt - b.updatedAt);
+      const over = candidates.length - safeMaxClients;
+      for (let i = 0; i < over; i += 1) {
+        evictedIds.push(candidates[i].id);
+      }
+    }
+    const keepTarget = !evictedIds.includes(id);
+    return {
+      keepTarget,
+      evictedIds: evictedIds.filter(eid => eid !== id),
+    };
   }
 
   function pruneBucket(id, t) {
@@ -151,20 +230,29 @@ export function createClientInbox({
     if (!bucket) return null;
     const before = bucket.items.length;
     const alive = bucket.items.filter(item => item.expiresAt > t);
+    if (alive.length === before) return bucket;
     if (!alive.length) {
-      buckets.delete(id);
-      deleteBucket(id);
+      const dbRes = runDbWrite(s => { s.deleteOne.run(id); });
+      if (dbRes.ok) {
+        buckets.delete(id);
+      }
       return null;
     }
-    if (alive.length !== before) {
-      bucket.items = alive;
-      persistBucket(id, bucket);
+    const nextBucket = { items: alive, updatedAt: bucket.updatedAt };
+    const maxExpiresAt = maxItemExpiresAt(alive);
+    const dbRes = runDbWrite(s => {
+      s.upsert.run(id, JSON.stringify(nextBucket.items), nextBucket.updatedAt, maxExpiresAt);
+    });
+    if (dbRes.ok) {
+      buckets.set(id, nextBucket);
     }
-    return bucket;
+    return nextBucket;
   }
 
   function prune({ now: overrideNow } = {}) {
     const t = currentTime(overrideNow);
+    const toDelete = [];
+    const toUpdate = [];
     let removed = 0;
     for (const [id, bucket] of buckets) {
       const before = bucket.items.length;
@@ -172,115 +260,145 @@ export function createClientInbox({
       const diff = before - alive.length;
       removed += diff;
       if (!alive.length) {
-        buckets.delete(id);
-        deleteBucket(id);
+        toDelete.push(id);
       } else if (diff > 0) {
-        bucket.items = alive;
-        persistBucket(id, bucket);
+        toUpdate.push({
+          id,
+          bucket: { items: alive, updatedAt: bucket.updatedAt },
+          maxExpiresAt: maxItemExpiresAt(alive),
+        });
       }
     }
-    if (stmts) {
-      withDb(() => {
-        stmts.deleteExpired.run(t);
-      });
+    const dbRes = runDbWrite(s => {
+      for (const id of toDelete) s.deleteOne.run(id);
+      for (const item of toUpdate) {
+        s.upsert.run(item.id, JSON.stringify(item.bucket.items), item.bucket.updatedAt, item.maxExpiresAt);
+      }
+      s.deleteExpired.run(t);
+    }, { transactional: toDelete.length + toUpdate.length > 0 });
+    if (!dbRes.ok) {
+      return 0;
     }
+    for (const id of toDelete) buckets.delete(id);
+    for (const item of toUpdate) buckets.set(item.id, item.bucket);
     return removed;
   }
 
-  function evictOverflowClients(t) {
-    if (buckets.size <= safeMaxClients) return;
-    prune({ now: t });
-    while (buckets.size > safeMaxClients) {
-      let oldestId = null;
-      let oldestTs = Infinity;
-      for (const [id, bucket] of buckets) {
-        if (bucket.updatedAt < oldestTs) {
-          oldestTs = bucket.updatedAt;
-          oldestId = id;
-        }
-      }
-      if (!oldestId) break;
-      buckets.delete(oldestId);
-      deleteBucket(oldestId);
-    }
-  }
-
   function hydrateFromDb() {
-    if (!stmts) return;
+    if (!sqlite || dbClosed) return;
+    let s;
+    let rows;
+    try {
+      s = ensureStmts();
+      if (!s) return;
+      rows = s.selectAll.all();
+    } catch (err) {
+      if (isClosedDbError(err)) {
+        dbClosed = true;
+        stmts = null;
+        return;
+      }
+      console.warn('[client-inbox] sqlite hydrate failed:', err?.message || err);
+      return;
+    }
+
     const t = currentTime();
-    withDb(() => {
-      stmts.deleteExpired.run(t);
-      const rows = stmts.selectAll.all();
-      for (const row of rows) {
-        const rawKey = typeof row?.client_id === 'string' ? row.client_id : '';
-        const id = normalizeClientId(rawKey);
-        if (!id) {
-          if (rawKey) stmts.deleteOne.run(rawKey);
-          continue;
-        }
-        let parsed;
-        try {
-          parsed = JSON.parse(row.items_json);
-        } catch {
-          stmts.deleteOne.run(rawKey);
-          continue;
-        }
-        if (!Array.isArray(parsed)) {
-          stmts.deleteOne.run(rawKey);
-          continue;
-        }
+    const dirtyDeletes = [];
+    const dirtyUpserts = [];
+    for (const row of rows) {
+      const rawKey = typeof row?.client_id === 'string' ? row.client_id : '';
+      const id = normalizeClientId(rawKey);
+      if (!id) {
+        if (rawKey) dirtyDeletes.push(rawKey);
+        continue;
+      }
+      let parsed;
+      try {
+        parsed = JSON.parse(row.items_json);
+      } catch {
+        dirtyDeletes.push(rawKey);
+        continue;
+      }
+      if (!Array.isArray(parsed)) {
+        dirtyDeletes.push(rawKey);
+        continue;
+      }
 
-        const rawUpdatedAt = Number(row.updated_at);
-        const fallbackUpdatedAt = Number.isFinite(rawUpdatedAt) ? rawUpdatedAt : t;
-        const alive = [];
-        let dirty = rawKey !== id;
-        for (const entry of parsed) {
-          if (
-            entry
-            && typeof entry === 'object'
-            && entry.event
-            && typeof entry.event === 'object'
-            && !Array.isArray(entry.event)
-            && Number.isFinite(entry.expiresAt)
-            && entry.expiresAt > t
-          ) {
-            const queuedAt = Number.isFinite(entry.queuedAt) ? entry.queuedAt : fallbackUpdatedAt;
-            if (queuedAt !== entry.queuedAt) dirty = true;
-            alive.push({
-              event: entry.event,
-              queuedAt,
-              expiresAt: entry.expiresAt,
-            });
-          } else {
-            dirty = true;
-          }
-        }
-
-        if (!alive.length) {
-          stmts.deleteOne.run(rawKey);
-          continue;
-        }
-
-        let finalItems = alive;
-        if (alive.length > safeMaxPerClient) {
-          finalItems = alive.slice(alive.length - safeMaxPerClient);
+      const rawUpdatedAt = Number(row.updated_at);
+      const fallbackUpdatedAt = Number.isFinite(rawUpdatedAt) ? rawUpdatedAt : t;
+      const alive = [];
+      let dirty = rawKey !== id;
+      for (const entry of parsed) {
+        if (
+          entry
+          && typeof entry === 'object'
+          && entry.event
+          && typeof entry.event === 'object'
+          && !Array.isArray(entry.event)
+          && Number.isFinite(entry.expiresAt)
+          && entry.expiresAt > t
+        ) {
+          const queuedAt = Number.isFinite(entry.queuedAt) ? entry.queuedAt : fallbackUpdatedAt;
+          if (queuedAt !== entry.queuedAt) dirty = true;
+          alive.push({
+            event: entry.event,
+            queuedAt,
+            expiresAt: entry.expiresAt,
+          });
+        } else {
           dirty = true;
         }
-
-        const updatedAt = Number.isFinite(rawUpdatedAt) && rawUpdatedAt > 0
-          ? rawUpdatedAt
-          : (finalItems[finalItems.length - 1]?.queuedAt ?? t);
-        if (rawKey !== id) {
-          stmts.deleteOne.run(rawKey);
-        }
-        const bucket = { items: finalItems, updatedAt };
-        buckets.set(id, bucket);
-        if (dirty) {
-          persistBucket(id, bucket);
-        }
       }
-      evictOverflowClients(t);
-    });
+
+      if (!alive.length) {
+        dirtyDeletes.push(rawKey);
+        continue;
+      }
+
+      let finalItems = alive;
+      if (alive.length > safeMaxPerClient) {
+        finalItems = alive.slice(alive.length - safeMaxPerClient);
+        dirty = true;
+      }
+
+      const updatedAt = Number.isFinite(rawUpdatedAt) && rawUpdatedAt > 0
+        ? rawUpdatedAt
+        : (finalItems[finalItems.length - 1]?.queuedAt ?? t);
+      if (rawKey !== id) {
+        dirtyDeletes.push(rawKey);
+      }
+      const bucket = { items: finalItems, updatedAt };
+      buckets.set(id, bucket);
+      if (dirty) {
+        dirtyUpserts.push({ id, bucket, maxExpiresAt: maxItemExpiresAt(finalItems) });
+      }
+    }
+
+    const evictedIds = [];
+    if (buckets.size > safeMaxClients) {
+      const sorted = [...buckets.entries()].sort((a, b) => a[1].updatedAt - b[1].updatedAt);
+      const over = sorted.length - safeMaxClients;
+      for (let i = 0; i < over; i += 1) {
+        evictedIds.push(sorted[i][0]);
+      }
+    }
+    const evictedSet = new Set(evictedIds);
+
+    if (dirtyDeletes.length || dirtyUpserts.length || evictedIds.length) {
+      const dbRes = runDbWrite(st => {
+        st.deleteExpired.run(t);
+        for (const key of dirtyDeletes) st.deleteOne.run(key);
+        for (const entry of dirtyUpserts) {
+          if (!evictedSet.has(entry.id)) {
+            st.upsert.run(entry.id, JSON.stringify(entry.bucket.items), entry.bucket.updatedAt, entry.maxExpiresAt);
+          }
+        }
+        for (const eid of evictedIds) st.deleteOne.run(eid);
+      }, { transactional: true });
+      if (dbRes.ok) {
+        for (const eid of evictedIds) buckets.delete(eid);
+      }
+    }
   }
 
   hydrateFromDb();
@@ -288,121 +406,201 @@ export function createClientInbox({
   function enqueue(clientId, event, { now: overrideNow } = {}) {
     const id = normalizeClientId(clientId);
     if (!id || !event || typeof event !== 'object') {
-      return { queued: false, pending: 0, expiresAt: null };
+      return { ok: false, queued: false, persisted: false, pending: 0, expiresAt: null };
     }
     const t = currentTime(overrideNow);
-    let bucket = pruneBucket(id, t);
-    if (!bucket) {
-      bucket = { items: [], updatedAt: t };
-      buckets.set(id, bucket);
-    }
-
+    const existingAlive = getAliveItems(id, t);
     const expiresAt = t + safeTtlMs;
-    const items = bucket.items;
+    const nextItems = existingAlive.slice();
 
     if (event.type === 'external-queue') {
       if (event.mode !== 'append') {
         // 替换歌单：丢弃更早的待发歌单及依赖旧队列的播控指令，保留文字回复与音量控制。
-        bucket.items = items.filter(entry =>
+        const filtered = nextItems.filter(entry =>
           entry.event?.type !== 'external-queue' && !isQueueBoundControl(entry.event),
         );
-        bucket.items.push({ event, queuedAt: t, expiresAt });
+        nextItems.length = 0;
+        nextItems.push(...filtered, { event, queuedAt: t, expiresAt });
       } else {
         // 连续 append 或 replace 后紧跟 append：合并到队尾同批 external-queue，避免重连瞬发竞态跳歌。
-        const last = items[items.length - 1];
+        const last = nextItems[nextItems.length - 1];
         if (last?.event?.type === 'external-queue') {
           const prev = last.event;
           const mergedTracks = [
             ...(Array.isArray(prev.tracks) ? prev.tracks : []),
             ...(Array.isArray(event.tracks) ? event.tracks : []),
           ];
-          last.event = {
-            ...prev,
-            tracks: mergedTracks,
-            ...(event.say ? { say: event.say } : {}),
-            ...(event.reason ? { reason: event.reason } : {}),
-            ...(event.queuedAt ? { queuedAt: event.queuedAt } : {}),
-            ...(event.agentId ? { agentId: event.agentId } : {}),
-            ...(event.agentName ? { agentName: event.agentName } : {}),
-            ...(typeof event.autoContinue === 'boolean' ? { autoContinue: event.autoContinue } : {}),
-            ...(typeof event.loop === 'boolean' ? { loop: event.loop } : {}),
+          nextItems[nextItems.length - 1] = {
+            event: {
+              ...prev,
+              tracks: mergedTracks,
+              ...(event.say ? { say: event.say } : {}),
+              ...(event.reason ? { reason: event.reason } : {}),
+              ...(event.queuedAt ? { queuedAt: event.queuedAt } : {}),
+              ...(event.agentId ? { agentId: event.agentId } : {}),
+              ...(event.agentName ? { agentName: event.agentName } : {}),
+              ...(typeof event.autoContinue === 'boolean' ? { autoContinue: event.autoContinue } : {}),
+              ...(typeof event.loop === 'boolean' ? { loop: event.loop } : {}),
+            },
+            queuedAt: t,
+            expiresAt,
           };
-          last.queuedAt = t;
-          last.expiresAt = expiresAt;
         } else {
-          bucket.items.push({ event, queuedAt: t, expiresAt });
+          nextItems.push({ event, queuedAt: t, expiresAt });
         }
       }
     } else if (event.type === 'client-control' && COLLAPSIBLE_PREF_CONTROLS.has(event.command)) {
-      bucket.items = items.filter(entry =>
+      const filtered = nextItems.filter(entry =>
         !(entry.event?.type === 'client-control' && entry.event?.command === event.command),
       );
-      bucket.items.push({ event, queuedAt: t, expiresAt });
+      nextItems.length = 0;
+      nextItems.push(...filtered, { event, queuedAt: t, expiresAt });
     } else if (event.type === 'continue-pool') {
-      bucket.items = items.filter(entry => entry.event?.type !== 'continue-pool');
-      bucket.items.push({ event, queuedAt: t, expiresAt });
+      const filtered = nextItems.filter(entry => entry.event?.type !== 'continue-pool');
+      nextItems.length = 0;
+      nextItems.push(...filtered, { event, queuedAt: t, expiresAt });
     } else if (isPlayPauseControl(event)) {
-      const last = items[items.length - 1];
+      const last = nextItems[nextItems.length - 1];
       if (last && isPlayPauseControl(last.event)) {
-        last.event = event;
-        last.queuedAt = t;
-        last.expiresAt = expiresAt;
+        nextItems[nextItems.length - 1] = { event, queuedAt: t, expiresAt };
       } else {
-        bucket.items.push({ event, queuedAt: t, expiresAt });
+        nextItems.push({ event, queuedAt: t, expiresAt });
       }
     } else {
-      bucket.items.push({ event, queuedAt: t, expiresAt });
+      nextItems.push({ event, queuedAt: t, expiresAt });
     }
 
-    if (bucket.items.length > safeMaxPerClient) {
-      bucket.items.splice(0, bucket.items.length - safeMaxPerClient);
+    if (nextItems.length > safeMaxPerClient) {
+      nextItems.splice(0, nextItems.length - safeMaxPerClient);
     }
-    bucket.updatedAt = t;
-    evictOverflowClients(t);
-    if (buckets.has(id)) {
-      persistBucket(id, bucket);
+
+    const nextBucket = { items: nextItems, updatedAt: t };
+    const { keepTarget, evictedIds } = planWriteWithEviction(id, nextBucket, t);
+    const maxExpiresAt = maxItemExpiresAt(nextItems);
+
+    const dbRes = runDbWrite(s => {
+      if (keepTarget) {
+        s.upsert.run(id, JSON.stringify(nextBucket.items), nextBucket.updatedAt, maxExpiresAt);
+      }
+      for (const eid of evictedIds) s.deleteOne.run(eid);
+    }, { transactional: evictedIds.length > 0 });
+
+    if (!dbRes.ok) {
+      return {
+        ok: false,
+        queued: false,
+        persisted: false,
+        pending: existingAlive.length,
+        expiresAt: null,
+        busy: dbRes.busy,
+        error: dbRes.error,
+      };
+    }
+
+    for (const eid of evictedIds) buckets.delete(eid);
+    if (keepTarget) {
+      buckets.set(id, nextBucket);
+    } else {
+      buckets.delete(id);
     }
 
     return {
-      queued: true,
-      pending: bucket.items.length,
-      expiresAt,
+      ok: true,
+      queued: keepTarget,
+      persisted: dbRes.persisted,
+      pending: keepTarget ? nextBucket.items.length : 0,
+      expiresAt: keepTarget ? expiresAt : null,
+    };
+  }
+
+  function claim(clientId, { now: overrideNow } = {}) {
+    const id = normalizeClientId(clientId);
+    if (!id) return { ok: true, events: [], persisted: false, busy: false };
+    const bucket = buckets.get(id);
+    if (!bucket) return { ok: true, events: [], persisted: false, busy: false };
+    const t = currentTime(overrideNow);
+    const alive = bucket.items.filter(item => item.expiresAt > t);
+    const dbRes = runDbWrite(s => {
+      s.deleteOne.run(id);
+    });
+    if (!dbRes.ok) {
+      if (!alive.length) {
+        return { ok: true, events: [], persisted: false, busy: false };
+      }
+      return {
+        ok: false,
+        events: [],
+        persisted: false,
+        busy: dbRes.busy,
+        error: dbRes.error,
+      };
+    }
+    buckets.delete(id);
+    return {
+      ok: true,
+      events: alive.map(item => item.event),
+      persisted: dbRes.persisted,
+      busy: false,
     };
   }
 
   function drain(clientId, { now: overrideNow } = {}) {
-    const id = normalizeClientId(clientId);
-    if (!id) return [];
-    const t = currentTime(overrideNow);
-    const bucket = buckets.get(id);
-    if (!bucket) return [];
-    buckets.delete(id);
-    deleteBucket(id);
-    return bucket.items
-      .filter(item => item.expiresAt > t)
-      .map(item => item.event);
+    const claimed = claim(clientId, { now: overrideNow });
+    return claimed.ok ? claimed.events : [];
   }
 
   function requeueFront(clientId, events, { now: overrideNow } = {}) {
     const id = normalizeClientId(clientId);
-    if (!id || !Array.isArray(events) || !events.length) return 0;
     const t = currentTime(overrideNow);
-    const existing = pruneBucket(id, t);
+    const existingAlive = getAliveItems(id, t);
+    if (!id || !Array.isArray(events) || !events.length) {
+      return { ok: true, requeued: 0, pending: existingAlive.length, persisted: false, busy: false };
+    }
     const front = events
       .filter(evt => evt && typeof evt === 'object')
       .map(event => ({ event, queuedAt: t, expiresAt: t + safeTtlMs }));
-    if (!front.length) return existing?.items.length || 0;
-    const merged = existing ? [...front, ...existing.items] : front;
+    if (!front.length) {
+      return { ok: true, requeued: 0, pending: existingAlive.length, persisted: false, busy: false };
+    }
+    const merged = [...front, ...existingAlive];
     const trimmed = merged.length > safeMaxPerClient
       ? merged.slice(merged.length - safeMaxPerClient)
       : merged;
-    const bucket = { items: trimmed, updatedAt: t };
-    buckets.set(id, bucket);
-    evictOverflowClients(t);
-    if (buckets.has(id)) {
-      persistBucket(id, bucket);
+    const nextBucket = { items: trimmed, updatedAt: t };
+    const { keepTarget, evictedIds } = planWriteWithEviction(id, nextBucket, t);
+    const maxExpiresAt = maxItemExpiresAt(trimmed);
+
+    const dbRes = runDbWrite(s => {
+      if (keepTarget) {
+        s.upsert.run(id, JSON.stringify(nextBucket.items), nextBucket.updatedAt, maxExpiresAt);
+      }
+      for (const eid of evictedIds) s.deleteOne.run(eid);
+    }, { transactional: evictedIds.length > 0 });
+
+    if (!dbRes.ok) {
+      return {
+        ok: false,
+        requeued: 0,
+        pending: existingAlive.length,
+        persisted: false,
+        busy: dbRes.busy,
+        error: dbRes.error,
+      };
     }
-    return buckets.has(id) ? trimmed.length : 0;
+
+    for (const eid of evictedIds) buckets.delete(eid);
+    if (keepTarget) {
+      buckets.set(id, nextBucket);
+    } else {
+      buckets.delete(id);
+    }
+    return {
+      ok: true,
+      requeued: keepTarget ? front.length : 0,
+      pending: keepTarget ? trimmed.length : 0,
+      persisted: dbRes.persisted,
+      busy: false,
+    };
   }
 
   function peek(clientId, { now: overrideNow } = {}) {
@@ -422,14 +620,23 @@ export function createClientInbox({
   }
 
   function stats({ now: overrideNow } = {}) {
-    prune({ now: overrideNow });
+    const t = currentTime(overrideNow);
+    prune({ now: t });
+    let clients = 0;
     let pending = 0;
-    for (const bucket of buckets.values()) pending += bucket.items.length;
-    return { clients: buckets.size, pending };
+    for (const bucket of buckets.values()) {
+      const aliveCount = bucket.items.filter(item => item.expiresAt > t).length;
+      if (aliveCount > 0) {
+        clients += 1;
+        pending += aliveCount;
+      }
+    }
+    return { clients, pending };
   }
 
   return {
     enqueue,
+    claim,
     drain,
     requeueFront,
     peek,

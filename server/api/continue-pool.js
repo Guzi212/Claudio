@@ -4,6 +4,7 @@ import { resolveTrack as defaultResolveTrack } from '../services/music.js';
 import {
   continuePoolView,
   continuePoolViewForClient,
+  isBusyDbError,
   saveContinuePool,
   setClientContinuePool,
   shuffleTracks,
@@ -98,7 +99,11 @@ export function mountContinuePoolRoutes(app, deps = {}) {
       const matched = tracks.map(({ title, artist, kugouId }) => ({ title, artist, kugouId }));
       if (pool.shuffle) shuffleTracks(pool.tracks, deps.random);
       if (targetClientId) {
-        setClientContinuePool(getRuntime(), targetClientId, pool, { db });
+        const saved = setClientContinuePool(getRuntime(), targetClientId, pool, { db });
+        if (!saved.ok) {
+          res.status(saved.busy ? 503 : 500).json({ ok: false, error: '设置续播池失败，原续播池保留' });
+          return;
+        }
         const view = continuePoolViewForClient(getRuntime(), targetClientId, { db });
         const delivery = normalizeClientDelivery(sendToClient(targetClientId, {
           type: 'continue-pool',
@@ -121,8 +126,8 @@ export function mountContinuePoolRoutes(app, deps = {}) {
       getRuntime().continuePool = pool;
       broadcast({ type: 'continue-pool', continuePool: continuePoolView(getRuntime()) });
       res.json({ ok: true, continuePool: continuePoolView(getRuntime()), matched, failed });
-    } catch {
-      res.status(502).json({ ok: false, error: '设置续播池失败，原续播池保留' });
+    } catch (err) {
+      res.status(isBusyDbError(err) ? 503 : 502).json({ ok: false, error: '设置续播池失败，原续播池保留' });
     }
   };
   app.put('/api/continue-pool', set);
@@ -130,12 +135,21 @@ export function mountContinuePoolRoutes(app, deps = {}) {
   app.delete('/api/continue-pool', (req, res) => {
     const targetClientId = clip(req.query?.targetClientId ?? req.body?.targetClientId, 80);
     if (targetClientId) {
-      setClientContinuePool(getRuntime(), targetClientId, null, { db });
+      const removed = setClientContinuePool(getRuntime(), targetClientId, null, { db });
+      if (!removed.ok) {
+        res.status(removed.busy ? 503 : 500).json({ ok: false, targetClientId, error: '删除续播池失败，原续播池保留' });
+        return;
+      }
       sendToClient(targetClientId, { type: 'continue-pool', targetClientId, continuePool: null });
       res.json({ ok: true, targetClientId, continuePool: null });
       return;
     }
-    saveContinuePool(db, null);
+    try {
+      saveContinuePool(db, null);
+    } catch (err) {
+      res.status(isBusyDbError(err) ? 503 : 500).json({ ok: false, error: '删除续播池失败，原续播池保留' });
+      return;
+    }
     getRuntime().continuePool = null;
     broadcast({ type: 'continue-pool', continuePool: null });
     res.json({ ok: true, continuePool: null });

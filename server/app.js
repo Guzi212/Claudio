@@ -63,6 +63,7 @@ import { musicService, getMusicProvider, getEnabledProviders } from './services/
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..');
+const DEFAULT_INBOX_FLUSH_RETRY_DELAYS_MS = [50, 100, 200, 400, 800];
 
 // 复用上游 CDN TCP 连接，避免 iOS Safari 连续 Range 分段请求每次重新握手。
 const proxyHttpAgent = new http.Agent({ keepAlive: true, maxSockets: 16 });
@@ -121,6 +122,7 @@ export function createApp(options = {}) {
   const continuePoolDeps = {
     ...(options.resolveTrack ? { resolveTrack: options.resolveTrack } : {}),
     ...(options.fetchUserPlaylistTracks ? { fetchUserPlaylistTracks: options.fetchUserPlaylistTracks } : {}),
+    ...(typeof options.random === 'function' ? { random: options.random } : {}),
   };
 
   const app = express();
@@ -160,6 +162,78 @@ export function createApp(options = {}) {
     now: options.now,
   });
 
+  const flushRetryDelays = Array.isArray(options.inboxFlushRetryDelaysMs)
+    ? options.inboxFlushRetryDelaysMs.filter(ms => typeof ms === 'number' && Number.isFinite(ms) && ms >= 0)
+    : DEFAULT_INBOX_FLUSH_RETRY_DELAYS_MS;
+  const pendingFlushTimers = new Map();
+  const pendingRequeues = new Map();
+
+  function clearFlushTimer(clientId) {
+    const entry = pendingFlushTimers.get(clientId);
+    if (entry) {
+      clearTimeout(entry.timer);
+      pendingFlushTimers.delete(clientId);
+    }
+  }
+
+  function clearRequeueEntry(clientId) {
+    const entry = pendingRequeues.get(clientId);
+    if (entry) {
+      if (entry.timer) clearTimeout(entry.timer);
+      pendingRequeues.delete(clientId);
+    }
+  }
+
+  function clearAllInboxTimers() {
+    for (const entry of pendingFlushTimers.values()) clearTimeout(entry.timer);
+    pendingFlushTimers.clear();
+    for (const entry of pendingRequeues.values()) {
+      if (entry.timer) clearTimeout(entry.timer);
+    }
+    pendingRequeues.clear();
+  }
+
+  function retryRequeueFront(clientId, attempt) {
+    const entry = pendingRequeues.get(clientId);
+    if (!entry) return;
+    entry.timer = null;
+    const res = clientInbox.requeueFront(clientId, entry.events);
+    if (res.ok) {
+      pendingRequeues.delete(clientId);
+      return;
+    }
+    if (res.busy && attempt < flushRetryDelays.length) {
+      const timer = setTimeout(() => {
+        retryRequeueFront(clientId, attempt + 1);
+      }, flushRetryDelays[attempt]);
+      timer.unref?.();
+      entry.timer = timer;
+      return;
+    }
+    pendingRequeues.delete(clientId);
+  }
+
+  function scheduleRequeueFront(clientId, events) {
+    if (!clientId || !Array.isArray(events) || !events.length) return;
+    const existing = pendingRequeues.get(clientId);
+    if (existing?.timer) clearTimeout(existing.timer);
+    const combined = existing ? [...existing.events, ...events] : events;
+    const res = clientInbox.requeueFront(clientId, combined);
+    if (res.ok) {
+      pendingRequeues.delete(clientId);
+      return;
+    }
+    if (res.busy && flushRetryDelays.length > 0) {
+      const timer = setTimeout(() => {
+        retryRequeueFront(clientId, 1);
+      }, flushRetryDelays[0]);
+      timer.unref?.();
+      pendingRequeues.set(clientId, { events: combined, timer });
+      return;
+    }
+    pendingRequeues.delete(clientId);
+  }
+
   function broadcast(event) {
     const payload = JSON.stringify(event);
     for (const ws of wsClients.clients()) {
@@ -172,38 +246,92 @@ export function createApp(options = {}) {
   function sendToClient(clientId, event) {
     const id = typeof clientId === 'string' ? clientId.trim() : '';
     if (!id) return { delivered: 0, queued: false, pending: 0 };
-    const payload = JSON.stringify(event);
-    let delivered = 0;
+
+    const openTargets = [];
     for (const ws of wsClients.clientsForId(id)) {
-      if (ws.readyState === 1) {
-        try {
-          ws.send(payload);
-          delivered += 1;
-        } catch { /* ignore */ }
+      if (ws.readyState === 1) openTargets.push(ws);
+    }
+
+    if (openTargets.length > 0 && (clientInbox.pendingCount(id) > 0 || pendingRequeues.has(id))) {
+      flushPendingToClient(id, openTargets[0]);
+    }
+
+    if (openTargets.length > 0 && clientInbox.pendingCount(id) === 0 && !pendingRequeues.has(id)) {
+      const payload = JSON.stringify(event);
+      let delivered = 0;
+      for (const ws of openTargets) {
+        if (ws.readyState === 1) {
+          try {
+            ws.send(payload);
+            delivered += 1;
+          } catch { /* ignore */ }
+        }
+      }
+      if (delivered > 0) {
+        return { delivered, queued: false, pending: clientInbox.pendingCount(id) };
       }
     }
-    if (delivered > 0) {
-      return { delivered, queued: false, pending: clientInbox.pendingCount(id) };
-    }
+
     const queued = clientInbox.enqueue(id, event);
+    if (queued.ok === false) {
+      return {
+        ok: false,
+        delivered: 0,
+        queued: false,
+        pending: queued.pending,
+        busy: Boolean(queued.busy),
+        error: queued.error,
+      };
+    }
     return { delivered: 0, queued: queued.queued, pending: queued.pending };
   }
 
-  function flushPendingToClient(clientId, ws) {
+  function flushPendingToClient(clientId, ws, attempt = 0) {
+    clearFlushTimer(clientId);
     if (!clientId || !ws || ws.readyState !== 1) return 0;
-    const events = clientInbox.drain(clientId);
+
+    if (pendingRequeues.has(clientId)) {
+      const rq = pendingRequeues.get(clientId);
+      const rqRes = clientInbox.requeueFront(clientId, rq.events);
+      if (!rqRes.ok) {
+        if (rqRes.busy && attempt < flushRetryDelays.length) {
+          const timer = setTimeout(() => {
+            flushPendingToClient(clientId, ws, attempt + 1);
+          }, flushRetryDelays[attempt]);
+          timer.unref?.();
+          pendingFlushTimers.set(clientId, { timer, ws });
+        }
+        return 0;
+      }
+      clearRequeueEntry(clientId);
+    }
+
+    const claimed = clientInbox.claim(clientId);
+    if (!claimed.ok) {
+      if (claimed.busy && attempt < flushRetryDelays.length) {
+        const timer = setTimeout(() => {
+          flushPendingToClient(clientId, ws, attempt + 1);
+        }, flushRetryDelays[attempt]);
+        timer.unref?.();
+        pendingFlushTimers.set(clientId, { timer, ws });
+      }
+      return 0;
+    }
+
+    const events = claimed.events;
     if (!events.length) return 0;
+
     let flushed = 0;
     for (let i = 0; i < events.length; i += 1) {
       if (ws.readyState !== 1) {
-        clientInbox.requeueFront(clientId, events.slice(i));
+        scheduleRequeueFront(clientId, events.slice(i));
         break;
       }
       try {
         ws.send(JSON.stringify(events[i]));
         flushed += 1;
       } catch {
-        clientInbox.requeueFront(clientId, events.slice(i));
+        scheduleRequeueFront(clientId, events.slice(i));
         break;
       }
     }
@@ -231,6 +359,7 @@ export function createApp(options = {}) {
   // stateBroadcast 的回声规则和续播结束处理集中在 runtime 路由。
   mountRuntimeRoutes(app, {
     runtime, broadcast, db,
+    ...(typeof options.random === 'function' ? { random: options.random } : {}),
     canReportState: clientId => wsClients.canReportState(clientId),
     statusOptions: () => ({
       listeners: wsClients.size(),
@@ -466,6 +595,14 @@ export function createApp(options = {}) {
         }
       });
       ws.on('close', () => {
+        const closedEntry = wsClients.getClient(ws);
+        const closedId = closedEntry?.clientId || '';
+        if (closedId) {
+          const pending = pendingFlushTimers.get(closedId);
+          if (pending && pending.ws === ws) {
+            clearFlushTimer(closedId);
+          }
+        }
         const nextLeader = wsClients.disconnect(ws);
         runtime.active = wsClients.size() > 0;
         broadcast(leaderBroadcast(nextLeader));
@@ -492,10 +629,14 @@ export function createApp(options = {}) {
     clientInbox.prune();
   }, wsPingIntervalMs);
   wsPingTimer.unref?.();
-  wss.on('close', () => clearInterval(wsPingTimer));
+  wss.on('close', () => {
+    clearInterval(wsPingTimer);
+    clearAllInboxTimers();
+  });
 
   function stopBackground() {
     clearInterval(wsPingTimer);
+    clearAllInboxTimers();
   }
 
   return {

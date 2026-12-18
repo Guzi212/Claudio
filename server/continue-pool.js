@@ -34,13 +34,43 @@ function isClosedDbError(err) {
   return /not open|already closed|database.*closed|statement has been finalized/i.test(msg);
 }
 
-function withSqlite(fn, fallback = undefined) {
+export function isBusyDbError(err) {
+  if (!err) return false;
+  const code = Number(err.errcode);
+  if (Number.isInteger(code)) {
+    const primary = code & 0xff;
+    if (primary === 5 || primary === 6) return true;
+  }
+  const msg = String(err?.message || err?.errstr || err || '');
+  return /database is locked|database table is locked|sqlite_busy|sqlite_locked/i.test(msg);
+}
+
+function runSqliteWrite(sqlite, store, fn, { transactional = false } = {}) {
+  if (!sqlite || store.closedDbs.has(sqlite)) {
+    return { ok: true, persisted: false, busy: false, error: null };
+  }
+  let begun = false;
   try {
-    return fn();
+    if (transactional) {
+      sqlite.exec('BEGIN IMMEDIATE');
+      begun = true;
+    }
+    fn();
+    if (transactional) {
+      sqlite.exec('COMMIT');
+      begun = false;
+    }
+    return { ok: true, persisted: true, busy: false, error: null };
   } catch (err) {
-    if (isClosedDbError(err)) return fallback;
+    if (begun) {
+      try { sqlite.exec('ROLLBACK'); } catch { /* ignore */ }
+    }
+    if (isClosedDbError(err)) {
+      store.closedDbs.add(sqlite);
+      return { ok: true, persisted: false, busy: false, error: null };
+    }
     console.warn('[continue-pool] sqlite sync failed:', err?.message || err);
-    return fallback;
+    return { ok: false, persisted: false, busy: isBusyDbError(err), error: err };
   }
 }
 
@@ -52,10 +82,50 @@ function getStandaloneStore(runtime) {
       clientPools: new Map(),
       clientCursors: new Map(),
       hydratedDbs: new WeakSet(),
+      closedDbs: new WeakSet(),
     };
     standalonePoolStates.set(runtime, store);
   }
   return store;
+}
+
+function findOverflowKeys(map, incomingKey, maxEntries = MAX_STANDALONE_CLIENTS) {
+  const projectedSize = map.has(incomingKey) ? map.size : map.size + 1;
+  if (projectedSize <= maxEntries) return [];
+  const candidates = [];
+  for (const [key, entry] of map.entries()) {
+    if (key === incomingKey) continue;
+    candidates.push({ key, ts: Number(entry?.updatedAt) || 0 });
+  }
+  candidates.sort((a, b) => a.ts - b.ts);
+  return candidates.slice(0, projectedSize - maxEntries).map(c => c.key);
+}
+
+function clonePoolSnapshot(pool) {
+  return {
+    name: pool.name,
+    source: pool.source,
+    shuffle: Boolean(pool.shuffle),
+    loop: Boolean(pool.loop),
+    batchSize: pool.batchSize,
+    cursor: pool.cursor,
+    setAt: pool.setAt,
+    lastContinuedAt: pool.lastContinuedAt ?? null,
+    continuedCount: pool.continuedCount,
+    tracks: pool.tracks.map(t => ({ ...t })),
+  };
+}
+
+function hasDedicatedPoolChanged(prev, next) {
+  if (!prev || !next) return true;
+  if (prev.cursor !== next.cursor) return true;
+  if (prev.continuedCount !== next.continuedCount) return true;
+  if ((prev.lastContinuedAt ?? null) !== (next.lastContinuedAt ?? null)) return true;
+  if (prev.tracks.length !== next.tracks.length) return true;
+  for (let i = 0; i < prev.tracks.length; i += 1) {
+    if (continueTrackKey(prev.tracks[i]) !== continueTrackKey(next.tracks[i])) return true;
+  }
+  return false;
 }
 
 function normalizeClientId(clientId) {
@@ -162,64 +232,101 @@ function buildPoolView(pool, { tracks = false } = {}) {
 export function hydrateClientContinuePools(runtime, db) {
   const store = getStandaloneStore(runtime);
   const sqlite = resolveSqliteDb(db);
-  if (!store || !sqlite || store.hydratedDbs.has(sqlite)) return 0;
+  if (!store || !sqlite || store.hydratedDbs.has(sqlite) || store.closedDbs.has(sqlite)) return 0;
 
-  return withSqlite(() => {
+  let rows;
+  try {
     ensureClientContinuePoolsTable(sqlite);
-    const rows = sqlite.prepare(`
+    rows = sqlite.prepare(`
       SELECT client_id, pool_json, updated_at
       FROM client_continue_pools
       ORDER BY updated_at ASC
     `).all();
-    store.hydratedDbs.add(sqlite);
-    const deleteStmt = sqlite.prepare(`DELETE FROM client_continue_pools WHERE client_id = ?`);
-    const upsertStmt = sqlite.prepare(`
-      INSERT INTO client_continue_pools (client_id, pool_json, updated_at)
-      VALUES (?, ?, ?)
-      ON CONFLICT(client_id) DO UPDATE SET
-        pool_json = excluded.pool_json,
-        updated_at = excluded.updated_at
-    `);
+  } catch (err) {
+    if (isClosedDbError(err)) {
+      store.closedDbs.add(sqlite);
+      return 0;
+    }
+    console.warn('[continue-pool] sqlite hydrate failed:', err?.message || err);
+    return 0;
+  }
 
-    let loaded = 0;
-    for (const row of rows) {
-      const rawKey = typeof row?.client_id === 'string' ? row.client_id : '';
-      const id = normalizeClientId(rawKey);
-      if (!id) {
-        if (rawKey) deleteStmt.run(rawKey);
-        continue;
-      }
-      let pool;
-      try {
-        pool = JSON.parse(row.pool_json);
-      } catch {
-        deleteStmt.run(rawKey);
-        continue;
-      }
-      if (!isValidPool(pool)) {
-        deleteStmt.run(rawKey);
-        continue;
-      }
-      const rawUpdatedAt = Number(row.updated_at);
-      const updatedAt = Number.isFinite(rawUpdatedAt) && rawUpdatedAt > 0 ? rawUpdatedAt : Date.now();
+  store.hydratedDbs.add(sqlite);
+  const dirtyDeletes = [];
+  const dirtyUpserts = [];
+  let loaded = 0;
+
+  for (const row of rows) {
+    const rawKey = typeof row?.client_id === 'string' ? row.client_id : '';
+    const id = normalizeClientId(rawKey);
+    if (!id) {
+      if (rawKey) dirtyDeletes.push(rawKey);
+      continue;
+    }
+    let pool;
+    try {
+      pool = JSON.parse(row.pool_json);
+    } catch {
+      dirtyDeletes.push(rawKey);
+      continue;
+    }
+    if (!isValidPool(pool)) {
+      dirtyDeletes.push(rawKey);
+      continue;
+    }
+    const rawUpdatedAt = Number(row.updated_at);
+    const updatedAt = Number.isFinite(rawUpdatedAt) && rawUpdatedAt > 0 ? rawUpdatedAt : Date.now();
+    if (rawKey !== id) {
+      dirtyDeletes.push(rawKey);
+    }
+    if (!store.clientPools.has(id)) {
+      const normalizedPool = clonePoolSnapshot(pool);
+      store.clientPools.set(id, { pool: normalizedPool, updatedAt });
+      loaded += 1;
       if (rawKey !== id) {
-        deleteStmt.run(rawKey);
+        dirtyUpserts.push({ id, pool: normalizedPool, updatedAt });
       }
-      if (!store.clientPools.has(id)) {
-        store.clientPools.set(id, { pool, updatedAt });
-        loaded += 1;
-        if (rawKey !== id) {
-          upsertStmt.run(id, JSON.stringify(pool), updatedAt);
+    }
+  }
+
+  const evictedIds = [];
+  if (store.clientPools.size > MAX_STANDALONE_CLIENTS) {
+    const sorted = [...store.clientPools.entries()]
+      .sort((a, b) => (Number(a[1]?.updatedAt) || 0) - (Number(b[1]?.updatedAt) || 0));
+    const over = sorted.length - MAX_STANDALONE_CLIENTS;
+    for (let i = 0; i < over; i += 1) {
+      evictedIds.push(sorted[i][0]);
+    }
+  }
+  const evictedSet = new Set(evictedIds);
+
+  if (dirtyDeletes.length || dirtyUpserts.length || evictedIds.length) {
+    const dbRes = runSqliteWrite(sqlite, store, () => {
+      const deleteStmt = sqlite.prepare(`DELETE FROM client_continue_pools WHERE client_id = ?`);
+      const upsertStmt = sqlite.prepare(`
+        INSERT INTO client_continue_pools (client_id, pool_json, updated_at)
+        VALUES (?, ?, ?)
+        ON CONFLICT(client_id) DO UPDATE SET
+          pool_json = excluded.pool_json,
+          updated_at = excluded.updated_at
+      `);
+      for (const rawKey of dirtyDeletes) deleteStmt.run(rawKey);
+      for (const item of dirtyUpserts) {
+        if (!evictedSet.has(item.id)) {
+          upsertStmt.run(item.id, JSON.stringify(item.pool), item.updatedAt);
         }
       }
+      for (const eid of evictedIds) deleteStmt.run(eid);
+    }, { transactional: true });
+    if (dbRes.ok) {
+      for (const eid of evictedIds) {
+        store.clientPools.delete(eid);
+        store.clientCursors.delete(eid);
+      }
     }
+  }
 
-    const evicted = evictOldestIfNeeded(store.clientPools);
-    for (const evictedId of evicted) {
-      deleteStmt.run(evictedId);
-    }
-    return loaded;
-  }, 0);
+  return loaded;
 }
 
 export function getClientContinuePool(runtime, clientId, { db = null } = {}) {
@@ -233,42 +340,67 @@ export function getClientContinuePool(runtime, clientId, { db = null } = {}) {
 export function setClientContinuePool(runtime, clientId, pool, { now = Date.now, db = null } = {}) {
   const id = normalizeClientId(clientId);
   const store = getStandaloneStore(runtime);
-  if (!id || !store) return null;
+  if (!id || !store) {
+    return { ok: false, pool: null, persisted: false, busy: false, error: new Error('invalid_client') };
+  }
   if (db) hydrateClientContinuePools(runtime, db);
-  store.clientCursors.delete(id);
   const sqlite = resolveSqliteDb(db);
+  const prevPool = store.clientPools.get(id)?.pool || null;
+
   if (!pool) {
-    store.clientPools.delete(id);
-    if (sqlite) {
-      withSqlite(() => {
-        ensureClientContinuePoolsTable(sqlite);
-        sqlite.prepare(`DELETE FROM client_continue_pools WHERE client_id = ?`).run(id);
-      });
-    }
-    return null;
-  }
-  const updatedAt = now();
-  store.clientPools.set(id, { pool, updatedAt });
-  const evicted = evictOldestIfNeeded(store.clientPools);
-  if (sqlite) {
-    withSqlite(() => {
+    const dbRes = runSqliteWrite(sqlite, store, () => {
       ensureClientContinuePoolsTable(sqlite);
-      if (store.clientPools.has(id)) {
-        sqlite.prepare(`
-          INSERT INTO client_continue_pools (client_id, pool_json, updated_at)
-          VALUES (?, ?, ?)
-          ON CONFLICT(client_id) DO UPDATE SET
-            pool_json = excluded.pool_json,
-            updated_at = excluded.updated_at
-        `).run(id, JSON.stringify(pool), updatedAt);
-      }
-      if (evicted.length) {
-        const delStmt = sqlite.prepare(`DELETE FROM client_continue_pools WHERE client_id = ?`);
-        for (const evictedId of evicted) delStmt.run(evictedId);
-      }
+      sqlite.prepare(`DELETE FROM client_continue_pools WHERE client_id = ?`).run(id);
     });
+    if (!dbRes.ok) {
+      return {
+        ok: false,
+        pool: prevPool,
+        persisted: false,
+        busy: dbRes.busy,
+        error: dbRes.error,
+      };
+    }
+    store.clientPools.delete(id);
+    store.clientCursors.delete(id);
+    return { ok: true, pool: null, persisted: dbRes.persisted };
   }
-  return pool;
+
+  const updatedAt = now();
+  const nextPool = clonePoolSnapshot(pool);
+  const evicted = findOverflowKeys(store.clientPools, id);
+  const dbRes = runSqliteWrite(sqlite, store, () => {
+    ensureClientContinuePoolsTable(sqlite);
+    sqlite.prepare(`
+      INSERT INTO client_continue_pools (client_id, pool_json, updated_at)
+      VALUES (?, ?, ?)
+      ON CONFLICT(client_id) DO UPDATE SET
+        pool_json = excluded.pool_json,
+        updated_at = excluded.updated_at
+    `).run(id, JSON.stringify(nextPool), updatedAt);
+    if (evicted.length) {
+      const delStmt = sqlite.prepare(`DELETE FROM client_continue_pools WHERE client_id = ?`);
+      for (const evictedId of evicted) delStmt.run(evictedId);
+    }
+  }, { transactional: evicted.length > 0 });
+
+  if (!dbRes.ok) {
+    return {
+      ok: false,
+      pool: prevPool,
+      persisted: false,
+      busy: dbRes.busy,
+      error: dbRes.error,
+    };
+  }
+
+  for (const evictedId of evicted) {
+    store.clientPools.delete(evictedId);
+    store.clientCursors.delete(evictedId);
+  }
+  store.clientPools.set(id, { pool: nextPool, updatedAt });
+  store.clientCursors.delete(id);
+  return { ok: true, pool: nextPool, persisted: dbRes.persisted };
 }
 
 export function continuePoolViewForClient(runtime, clientId, { tracks = false, db = null } = {}) {
@@ -278,6 +410,7 @@ export function continuePoolViewForClient(runtime, clientId, { tracks = false, d
 // 为手机独立端拉取下一批续播曲目：
 // - 优先使用该 clientId 专属续播池；若未配置则只读复用全局 runtime.continuePool；
 // - 每个 clientId 维护独立游标与洗牌副本，绝不改写全局 runtime.queue/index/continuePool 或落盘 prefs；
+// - 专属池的游标、洗牌顺序、累计数及最后续播时间同步落盘 SQLite，仅写库成功后提交内存状态；
 // - 优先排除当前队列已有曲目且本批内部去重；当 loop=true 且池内全部曲目均已播过时开启新一轮并避免首尾连放同一首。
 export function takeContinueBatchForClient(runtime, clientId, {
   excludeIds = [],
@@ -290,62 +423,86 @@ export function takeContinueBatchForClient(runtime, clientId, {
   const id = normalizeClientId(clientId);
   const store = getStandaloneStore(runtime);
   if (!id || !store) {
-    return { continued: false, tracks: [], reason: 'invalid_client', continuePool: null };
+    return { ok: false, continued: false, tracks: [], reason: 'invalid_client', continuePool: null };
   }
   if (db) hydrateClientContinuePools(runtime, db);
   const dedicated = store.clientPools.get(id)?.pool || null;
+  const isDedicated = Boolean(dedicated);
   const sourcePool = dedicated || runtime?.continuePool || null;
   if (!sourcePool?.tracks?.length) {
-    return { continued: false, tracks: [], reason: 'empty_pool', continuePool: null };
+    return { ok: true, continued: false, tracks: [], reason: 'empty_pool', continuePool: null };
   }
 
-  const stamp = poolStampFor(sourcePool, Boolean(dedicated));
-  let state = store.clientCursors.get(id);
-  if (!state || state.stamp !== stamp) {
+  const stamp = poolStampFor(sourcePool, isDedicated);
+  let currentState = store.clientCursors.get(id);
+  if (!currentState || currentState.stamp !== stamp) {
     const tracks = sourcePool.tracks.map(t => ({ ...t }));
-    if (sourcePool.shuffle) shuffleTracks(tracks, random);
-    state = {
-      stamp,
-      name: sourcePool.name,
-      source: sourcePool.source,
-      shuffle: Boolean(sourcePool.shuffle),
-      loop: Boolean(sourcePool.loop),
-      batchSize: sourcePool.batchSize,
-      setAt: sourcePool.setAt,
-      cursor: 0,
-      lastContinuedAt: null,
-      continuedCount: 0,
-      tracks,
-      updatedAt: now(),
-    };
-    store.clientCursors.set(id, state);
+    if (isDedicated) {
+      currentState = {
+        stamp,
+        name: sourcePool.name,
+        source: sourcePool.source,
+        shuffle: Boolean(sourcePool.shuffle),
+        loop: Boolean(sourcePool.loop),
+        batchSize: sourcePool.batchSize,
+        setAt: sourcePool.setAt,
+        cursor: Number.isInteger(sourcePool.cursor) ? sourcePool.cursor : 0,
+        lastContinuedAt: sourcePool.lastContinuedAt ?? null,
+        continuedCount: Number.isInteger(sourcePool.continuedCount) ? sourcePool.continuedCount : 0,
+        tracks,
+        updatedAt: now(),
+      };
+    } else {
+      if (sourcePool.shuffle) shuffleTracks(tracks, random);
+      currentState = {
+        stamp,
+        name: sourcePool.name,
+        source: sourcePool.source,
+        shuffle: Boolean(sourcePool.shuffle),
+        loop: Boolean(sourcePool.loop),
+        batchSize: sourcePool.batchSize,
+        setAt: sourcePool.setAt,
+        cursor: 0,
+        lastContinuedAt: null,
+        continuedCount: 0,
+        tracks,
+        updatedAt: now(),
+      };
+    }
+    store.clientCursors.set(id, currentState);
     evictOldestIfNeeded(store.clientCursors);
   }
 
   const wantCount = Number.isInteger(batchSize) && batchSize >= 1 && batchSize <= 50
     ? batchSize
-    : state.batchSize;
-  const total = state.tracks.length;
-  if (!state.loop && state.cursor >= total) {
-    state.updatedAt = now();
+    : currentState.batchSize;
+  const total = currentState.tracks.length;
+  if (!currentState.loop && currentState.cursor >= total) {
+    currentState.updatedAt = now();
     return {
+      ok: true,
       continued: false,
       tracks: [],
       reason: 'pool_exhausted',
-      continuePool: buildPoolView(state),
+      continuePool: buildPoolView(currentState),
     };
   }
+
+  const nextState = {
+    ...currentState,
+    tracks: currentState.tracks.map(t => ({ ...t })),
+  };
 
   const excludeSet = normalizeExcludeSet(excludeIds);
   const picked = [];
   const pickedKeys = new Set();
 
   const advanceCursor = () => {
-    const track = state.tracks[state.cursor];
-    state.cursor += 1;
-    if (state.loop && state.cursor >= total) {
-      state.cursor = 0;
-      if (state.shuffle) shuffleTracks(state.tracks, random);
+    const track = nextState.tracks[nextState.cursor];
+    nextState.cursor += 1;
+    if (nextState.loop && nextState.cursor >= total) {
+      nextState.cursor = 0;
+      if (nextState.shuffle) shuffleTracks(nextState.tracks, random);
     }
     return track;
   };
@@ -353,31 +510,31 @@ export function takeContinueBatchForClient(runtime, clientId, {
   // 第一轮：优先挑当前队列尚未出现过的不重复曲目。
   // 循环模式下记录每次成功入批后的游标与曲目顺序快照，扫尾空扫结束时回滚到最后一次命中位置，
   // 防止尾批不足 batchSize 时游标多推整圈导致下一轮循环立即重放刚听完的尾批曲目。
-  let committedCursor = state.cursor;
-  let committedTracks = state.loop && state.shuffle ? [...state.tracks] : null;
-  const maxFirstPass = state.loop ? total : (total - state.cursor);
+  let committedCursor = nextState.cursor;
+  let committedTracks = nextState.loop && nextState.shuffle ? [...nextState.tracks] : null;
+  const maxFirstPass = nextState.loop ? total : (total - nextState.cursor);
   for (let scanned = 0; scanned < maxFirstPass && picked.length < wantCount; scanned += 1) {
-    if (state.cursor >= total) break;
+    if (nextState.cursor >= total) break;
     const track = advanceCursor();
     const key = continueTrackKey(track);
     if (key && pickedKeys.has(key)) continue;
     if (matchesExclude(track, excludeSet)) continue;
     if (key) pickedKeys.add(key);
     picked.push(track);
-    if (state.loop) {
-      committedCursor = state.cursor;
-      if (state.shuffle) committedTracks = [...state.tracks];
+    if (nextState.loop) {
+      committedCursor = nextState.cursor;
+      if (nextState.shuffle) committedTracks = [...nextState.tracks];
     }
   }
-  if (state.loop) {
-    state.cursor = committedCursor;
-    if (state.shuffle && committedTracks) state.tracks = committedTracks;
+  if (nextState.loop) {
+    nextState.cursor = committedCursor;
+    if (nextState.shuffle && committedTracks) nextState.tracks = committedTracks;
   }
 
   // 第二轮：仅当循环续播开启且池内全部曲目均在排除名单中时，开启新一轮循环，
   // 并在池内存在多首不同曲目时避免与刚播完的队尾曲目首尾连放。
-  if (picked.length === 0 && state.loop) {
-    const uniqueKeys = new Set(state.tracks.map(continueTrackKey).filter(Boolean));
+  if (picked.length === 0 && nextState.loop) {
+    const uniqueKeys = new Set(nextState.tracks.map(continueTrackKey).filter(Boolean));
     const uniqueTotal = uniqueKeys.size || total;
     const targetCount = Math.min(wantCount, uniqueTotal);
     const deferred = [];
@@ -401,30 +558,70 @@ export function takeContinueBatchForClient(runtime, clientId, {
     }
   }
 
-  state.updatedAt = now();
+  const updatedAt = now();
+  nextState.updatedAt = updatedAt;
+
+  let items = [];
+  if (picked.length > 0) {
+    const queuedAt = new Date(updatedAt).toISOString();
+    nextState.lastContinuedAt = queuedAt;
+    nextState.continuedCount += picked.length;
+    items = picked.map(track => ({
+      ...track,
+      audioUrl: null,
+      source: 'continue-pool',
+      queuedAt,
+    }));
+  }
+
+  if (isDedicated) {
+    const nextPool = clonePoolSnapshot(nextState);
+    if (hasDedicatedPoolChanged(dedicated, nextPool)) {
+      const sqlite = resolveSqliteDb(db);
+      const dbRes = runSqliteWrite(sqlite, store, () => {
+        ensureClientContinuePoolsTable(sqlite);
+        sqlite.prepare(`
+          INSERT INTO client_continue_pools (client_id, pool_json, updated_at)
+          VALUES (?, ?, ?)
+          ON CONFLICT(client_id) DO UPDATE SET
+            pool_json = excluded.pool_json,
+            updated_at = excluded.updated_at
+        `).run(id, JSON.stringify(nextPool), updatedAt);
+      });
+      if (!dbRes.ok) {
+        return {
+          ok: false,
+          continued: false,
+          tracks: [],
+          reason: 'storage_error',
+          busy: dbRes.busy,
+          error: dbRes.error,
+          continuePool: buildPoolView(currentState),
+        };
+      }
+    }
+    store.clientPools.set(id, { pool: nextPool, updatedAt });
+  }
+
+  store.clientCursors.set(id, nextState);
+  evictOldestIfNeeded(store.clientCursors);
+
   if (!picked.length) {
     return {
+      ok: true,
       continued: false,
       tracks: [],
       reason: 'pool_exhausted',
-      continuePool: buildPoolView(state),
+      continuePool: buildPoolView(nextState),
     };
   }
 
-  const queuedAt = new Date(state.updatedAt).toISOString();
-  state.lastContinuedAt = queuedAt;
-  state.continuedCount += picked.length;
-  const items = picked.map(track => ({
-    ...track,
-    audioUrl: null,
-    source: 'continue-pool',
-    queuedAt,
-  }));
   return {
+    ok: true,
     continued: true,
     tracks: items,
     reason: '',
-    continuePool: buildPoolView(state),
+    continuePool: buildPoolView(nextState),
   };
 }
 
