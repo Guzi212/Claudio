@@ -38,7 +38,7 @@ export function mountContinuePoolRoutes(app, deps = {}) {
       res.json({
         ok: true,
         targetClientId,
-        continuePool: continuePoolViewForClient(getRuntime(), targetClientId, { tracks: true }),
+        continuePool: continuePoolViewForClient(getRuntime(), targetClientId, { tracks: true, db }),
       });
       return;
     }
@@ -98,8 +98,8 @@ export function mountContinuePoolRoutes(app, deps = {}) {
       const matched = tracks.map(({ title, artist, kugouId }) => ({ title, artist, kugouId }));
       if (pool.shuffle) shuffleTracks(pool.tracks, deps.random);
       if (targetClientId) {
-        setClientContinuePool(getRuntime(), targetClientId, pool);
-        const view = continuePoolViewForClient(getRuntime(), targetClientId);
+        setClientContinuePool(getRuntime(), targetClientId, pool, { db });
+        const view = continuePoolViewForClient(getRuntime(), targetClientId, { db });
         const delivery = normalizeClientDelivery(sendToClient(targetClientId, {
           type: 'continue-pool',
           targetClientId,
@@ -130,7 +130,7 @@ export function mountContinuePoolRoutes(app, deps = {}) {
   app.delete('/api/continue-pool', (req, res) => {
     const targetClientId = clip(req.query?.targetClientId ?? req.body?.targetClientId, 80);
     if (targetClientId) {
-      setClientContinuePool(getRuntime(), targetClientId, null);
+      setClientContinuePool(getRuntime(), targetClientId, null, { db });
       sendToClient(targetClientId, { type: 'continue-pool', targetClientId, continuePool: null });
       res.json({ ok: true, targetClientId, continuePool: null });
       return;

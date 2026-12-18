@@ -1,10 +1,35 @@
-// 定向客户端短时离线信箱（in-memory）：
+// 定向客户端短时离线信箱（可选 SQLite 持久化 + 内存热缓存）：
 // 当 targetClientId 对应的 WS 暂不在线（如手机切后台或锁屏断连）时，
-// 暂存 external-queue / client-control / host-reply，待该 clientId 重连 identify 后自动按序补发并清空。
+// 暂存 external-queue / continue-pool / client-control / host-reply，
+// 写入 state.db（保留 TTL），待该 clientId 重连 identify 后自动按序补发并清空。
 
 export const DEFAULT_INBOX_TTL_MS = 15 * 60 * 1000;
 export const DEFAULT_MAX_PER_CLIENT = 20;
 export const DEFAULT_MAX_CLIENTS = 200;
+
+export function ensureClientInboxTable(database) {
+  database.exec(`
+    CREATE TABLE IF NOT EXISTS client_inbox (
+      client_id  TEXT PRIMARY KEY,
+      items_json TEXT NOT NULL,
+      updated_at INTEGER NOT NULL,
+      expires_at INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_client_inbox_expires ON client_inbox(expires_at);
+  `);
+}
+
+function resolveSqliteDb(db) {
+  if (!db || typeof db !== 'object') return null;
+  if (typeof db.exec === 'function' && typeof db.prepare === 'function') return db;
+  if (db.raw && typeof db.raw.exec === 'function' && typeof db.raw.prepare === 'function') return db.raw;
+  return null;
+}
+
+function isClosedDbError(err) {
+  const msg = String(err?.message || err || '');
+  return /not open|already closed|database.*closed|statement has been finalized/i.test(msg);
+}
 
 export function normalizeClientDelivery(result) {
   if (typeof result === 'number') {
@@ -44,6 +69,7 @@ export function createClientInbox({
   maxPerClient = DEFAULT_MAX_PER_CLIENT,
   maxClients = DEFAULT_MAX_CLIENTS,
   now = () => Date.now(),
+  db = null,
 } = {}) {
   const safeTtlMs = Number.isFinite(ttlMs) && ttlMs > 0 ? ttlMs : DEFAULT_INBOX_TTL_MS;
   const safeMaxPerClient = Number.isInteger(maxPerClient) && maxPerClient > 0
@@ -62,15 +88,78 @@ export function createClientInbox({
       : now();
   }
 
+  const sqlite = resolveSqliteDb(db);
+  let stmts = null;
+  if (sqlite) {
+    try {
+      ensureClientInboxTable(sqlite);
+      stmts = {
+        selectAll: sqlite.prepare(`
+          SELECT client_id, items_json, updated_at, expires_at
+          FROM client_inbox
+          ORDER BY updated_at ASC
+        `),
+        upsert: sqlite.prepare(`
+          INSERT INTO client_inbox (client_id, items_json, updated_at, expires_at)
+          VALUES (?, ?, ?, ?)
+          ON CONFLICT(client_id) DO UPDATE SET
+            items_json = excluded.items_json,
+            updated_at = excluded.updated_at,
+            expires_at = excluded.expires_at
+        `),
+        deleteOne: sqlite.prepare(`DELETE FROM client_inbox WHERE client_id = ?`),
+        deleteExpired: sqlite.prepare(`DELETE FROM client_inbox WHERE expires_at <= ?`),
+      };
+    } catch (err) {
+      stmts = null;
+      if (!isClosedDbError(err)) {
+        console.warn('[client-inbox] sqlite init failed:', err?.message || err);
+      }
+    }
+  }
+
+  function withDb(fn) {
+    if (!stmts) return;
+    try {
+      fn();
+    } catch (err) {
+      if (isClosedDbError(err)) return;
+      console.warn('[client-inbox] sqlite sync failed:', err?.message || err);
+    }
+  }
+
+  function persistBucket(id, bucket) {
+    if (!stmts || !bucket?.items?.length) return;
+    const maxExpiresAt = bucket.items.reduce(
+      (max, item) => (Number.isFinite(item.expiresAt) && item.expiresAt > max ? item.expiresAt : max),
+      0,
+    );
+    withDb(() => {
+      stmts.upsert.run(id, JSON.stringify(bucket.items), bucket.updatedAt, maxExpiresAt);
+    });
+  }
+
+  function deleteBucket(id) {
+    if (!stmts) return;
+    withDb(() => {
+      stmts.deleteOne.run(id);
+    });
+  }
+
   function pruneBucket(id, t) {
     const bucket = buckets.get(id);
     if (!bucket) return null;
+    const before = bucket.items.length;
     const alive = bucket.items.filter(item => item.expiresAt > t);
     if (!alive.length) {
       buckets.delete(id);
+      deleteBucket(id);
       return null;
     }
-    bucket.items = alive;
+    if (alive.length !== before) {
+      bucket.items = alive;
+      persistBucket(id, bucket);
+    }
     return bucket;
   }
 
@@ -80,9 +169,20 @@ export function createClientInbox({
     for (const [id, bucket] of buckets) {
       const before = bucket.items.length;
       const alive = bucket.items.filter(item => item.expiresAt > t);
-      removed += before - alive.length;
-      if (!alive.length) buckets.delete(id);
-      else bucket.items = alive;
+      const diff = before - alive.length;
+      removed += diff;
+      if (!alive.length) {
+        buckets.delete(id);
+        deleteBucket(id);
+      } else if (diff > 0) {
+        bucket.items = alive;
+        persistBucket(id, bucket);
+      }
+    }
+    if (stmts) {
+      withDb(() => {
+        stmts.deleteExpired.run(t);
+      });
     }
     return removed;
   }
@@ -101,8 +201,89 @@ export function createClientInbox({
       }
       if (!oldestId) break;
       buckets.delete(oldestId);
+      deleteBucket(oldestId);
     }
   }
+
+  function hydrateFromDb() {
+    if (!stmts) return;
+    const t = currentTime();
+    withDb(() => {
+      stmts.deleteExpired.run(t);
+      const rows = stmts.selectAll.all();
+      for (const row of rows) {
+        const rawKey = typeof row?.client_id === 'string' ? row.client_id : '';
+        const id = normalizeClientId(rawKey);
+        if (!id) {
+          if (rawKey) stmts.deleteOne.run(rawKey);
+          continue;
+        }
+        let parsed;
+        try {
+          parsed = JSON.parse(row.items_json);
+        } catch {
+          stmts.deleteOne.run(rawKey);
+          continue;
+        }
+        if (!Array.isArray(parsed)) {
+          stmts.deleteOne.run(rawKey);
+          continue;
+        }
+
+        const rawUpdatedAt = Number(row.updated_at);
+        const fallbackUpdatedAt = Number.isFinite(rawUpdatedAt) ? rawUpdatedAt : t;
+        const alive = [];
+        let dirty = rawKey !== id;
+        for (const entry of parsed) {
+          if (
+            entry
+            && typeof entry === 'object'
+            && entry.event
+            && typeof entry.event === 'object'
+            && !Array.isArray(entry.event)
+            && Number.isFinite(entry.expiresAt)
+            && entry.expiresAt > t
+          ) {
+            const queuedAt = Number.isFinite(entry.queuedAt) ? entry.queuedAt : fallbackUpdatedAt;
+            if (queuedAt !== entry.queuedAt) dirty = true;
+            alive.push({
+              event: entry.event,
+              queuedAt,
+              expiresAt: entry.expiresAt,
+            });
+          } else {
+            dirty = true;
+          }
+        }
+
+        if (!alive.length) {
+          stmts.deleteOne.run(rawKey);
+          continue;
+        }
+
+        let finalItems = alive;
+        if (alive.length > safeMaxPerClient) {
+          finalItems = alive.slice(alive.length - safeMaxPerClient);
+          dirty = true;
+        }
+
+        const updatedAt = Number.isFinite(rawUpdatedAt) && rawUpdatedAt > 0
+          ? rawUpdatedAt
+          : (finalItems[finalItems.length - 1]?.queuedAt ?? t);
+        if (rawKey !== id) {
+          stmts.deleteOne.run(rawKey);
+        }
+        const bucket = { items: finalItems, updatedAt };
+        buckets.set(id, bucket);
+        if (dirty) {
+          persistBucket(id, bucket);
+        }
+      }
+      evictOverflowClients(t);
+    });
+  }
+
+  hydrateFromDb();
 
   function enqueue(clientId, event, { now: overrideNow } = {}) {
     const id = normalizeClientId(clientId);
@@ -178,6 +359,9 @@ export function createClientInbox({
     }
     bucket.updatedAt = t;
     evictOverflowClients(t);
+    if (buckets.has(id)) {
+      persistBucket(id, bucket);
+    }
 
     return {
       queued: true,
@@ -193,6 +377,7 @@ export function createClientInbox({
     const bucket = buckets.get(id);
     if (!bucket) return [];
     buckets.delete(id);
+    deleteBucket(id);
     return bucket.items
       .filter(item => item.expiresAt > t)
       .map(item => item.event);
@@ -211,9 +396,13 @@ export function createClientInbox({
     const trimmed = merged.length > safeMaxPerClient
       ? merged.slice(merged.length - safeMaxPerClient)
       : merged;
-    buckets.set(id, { items: trimmed, updatedAt: t });
+    const bucket = { items: trimmed, updatedAt: t };
+    buckets.set(id, bucket);
     evictOverflowClients(t);
-    return trimmed.length;
+    if (buckets.has(id)) {
+      persistBucket(id, bucket);
+    }
+    return buckets.has(id) ? trimmed.length : 0;
   }
 
   function peek(clientId, { now: overrideNow } = {}) {

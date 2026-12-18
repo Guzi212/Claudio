@@ -24,7 +24,7 @@ import {
 import { applyProgress, readSavedScene } from './playback-control.js';
 import { createStreamRegistry, leaderBroadcast, progressBroadcast } from './runtime-events.js';
 import { createClientInbox } from './client-inbox.js';
-import { readContinuePool } from './continue-pool.js';
+import { hydrateClientContinuePools, readContinuePool } from './continue-pool.js';
 import { mountContinuePoolRoutes } from './api/continue-pool.js';
 import { mountRuntimeRoutes } from './api/runtime.js';
 import { readSavedVolume, hasSavedVolume, createVolumeSaver } from './volume-store.js';
@@ -148,10 +148,12 @@ export function createApp(options = {}) {
     scene: readSavedScene(db),
     continuePool: readContinuePool(db),
   };
+  hydrateClientContinuePools(runtime, db);
 
   const wss = new WebSocketServer({ noServer: true });
   const wsClients = createStreamRegistry();
   const clientInbox = createClientInbox({
+    db,
     ttlMs: options.inboxTtlMs,
     maxPerClient: options.inboxMaxPerClient,
     maxClients: options.inboxMaxClients,

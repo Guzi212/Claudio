@@ -2,6 +2,7 @@
 
 ## 未发布
 
+- **持久化手机独立端离线信箱与专属续播池至 SQLite**：`server/client-inbox.js` 与 `server/continue-pool.js` 新增基于 `state.db` 的 `client_inbox` / `client_continue_pools` 表同步落盘与启动恢复，后端重启后手机离线期间未送达的定向推送（`external-queue`、`continue-pool`、`client-control`、`host-reply`）与独立端专属续播池不再丢失，且严格保留原 TTL、去重合并、容量上限及重启不重放与桌面隔离语义。
 - **修复桌面端对话框消息被误判为手机端并支持按真实发送端标注与路由**：`server/api/host-ask.js` 新增 `resolveClientOrigin()`，按前端上报的 `clientOrigin`/`clientKind`、`standalone` 布尔值与服务端 `wsClients.clientInfoForId()`（`electron` 优先兜底，来源未知不猜测为手机）区分 `desktop`（`Claudio桌面端`）、`mobile`（`Claudio手机端`）、`web`（`Claudio网页端`）与 `unknown`（`Claudio`），仅真实手机独立端附带 `targetClientId` 定向说明；`pwa/views/player.js` 提交 `/api/host/ask` 时携带 `clientKind` 与 `clientOrigin`，并在桌面推歌后释放发送等待状态、独立手机端忽略非定向广播文字回复。
 - **修复酷狗自动续期代理冲突并暴露三源续期失败诊断字段**：`scripts/dev.js` 与 `desktop/supervisor.cjs` 拉起 `KuGouMusicApi` 时显式剥离宿主 `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY`（含小写变体），保留显式 `KUGOU_PROXY` → `KUGOU_API_PROXY` 转发，消除 `ALL_PROXY=socks5://` 触发 HTTP 续期接口 `/login/token` `ERR_ASSERTION` 502 的根因；酷狗、网易云与 QQ 登录续期失败时在 `state.db` 持久化脱敏错误原因与时间戳，并通过 `GET /api/health/integrations` 统一暴露 `lastRenewError` / `lastRenewFailedAt` 字段。
 - **修复手机端切后台/锁屏等待推歌丢包并增加等待期保活与重连自动补发**：服务端新增按 `targetClientId` 隔离的短时离线信箱（默认 15 分钟 TTL、单端容量上限、队列替换自动去重取最新与连续追加合并），定向调用 `/api/queue/external`、`/api/control`、`/api/host/reply` 时目标端不在线自动暂存并返回兼容的 `delivered: 0` + `queued` / `pending` 状态，该客户端重连 `identify` 后自动按序补发并清空缓存，同时 WS 心跳主动回收半开僵死连接；手机端 PWA 在点歌发送手势帧内启动轻量无声 PCM 保活（不打断已播曲目、不污染媒体控制中心、收到新歌无缝交棒、收到文字回复/失败/超时自动释放），`clientId` 改存单标签页 `sessionStorage` 防后台重载丢失，切回前台时立即探活/重连并防止桌面 `/api/now` 覆盖手机补发歌单。

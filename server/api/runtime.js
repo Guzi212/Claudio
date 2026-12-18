@@ -55,6 +55,7 @@ export function mountRuntimeRoutes(app, { runtime, broadcast, db, statusOptions 
       excludeIds: body.excludeIds || [],
       currentTrackId,
       batchSize: body.batchSize,
+      db,
     });
     res.json({
       ok: true,

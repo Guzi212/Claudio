@@ -11,6 +11,39 @@ const continueBoundaries = new WeakMap();
 // 不改写全局 runtime.queue / runtime.continuePool，也不落盘覆盖电脑端游标。
 const standalonePoolStates = new WeakMap();
 
+export function ensureClientContinuePoolsTable(database) {
+  database.exec(`
+    CREATE TABLE IF NOT EXISTS client_continue_pools (
+      client_id  TEXT PRIMARY KEY,
+      pool_json  TEXT NOT NULL,
+      updated_at INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_client_continue_pools_updated ON client_continue_pools(updated_at);
+  `);
+}
+
+function resolveSqliteDb(db) {
+  if (!db || typeof db !== 'object') return null;
+  if (typeof db.exec === 'function' && typeof db.prepare === 'function') return db;
+  if (db.raw && typeof db.raw.exec === 'function' && typeof db.raw.prepare === 'function') return db.raw;
+  return null;
+}
+
+function isClosedDbError(err) {
+  const msg = String(err?.message || err || '');
+  return /not open|already closed|database.*closed|statement has been finalized/i.test(msg);
+}
+
+function withSqlite(fn, fallback = undefined) {
+  try {
+    return fn();
+  } catch (err) {
+    if (isClosedDbError(err)) return fallback;
+    console.warn('[continue-pool] sqlite sync failed:', err?.message || err);
+    return fallback;
+  }
+}
+
 function getStandaloneStore(runtime) {
   if (!runtime || typeof runtime !== 'object') return null;
   let store = standalonePoolStates.get(runtime);
@@ -18,6 +51,7 @@ function getStandaloneStore(runtime) {
     store = {
       clientPools: new Map(),
       clientCursors: new Map(),
+      hydratedDbs: new WeakSet(),
     };
     standalonePoolStates.set(runtime, store);
   }
@@ -29,6 +63,7 @@ function normalizeClientId(clientId) {
 }
 
 function evictOldestIfNeeded(map, maxEntries = MAX_STANDALONE_CLIENTS) {
+  const evicted = [];
   while (map.size > maxEntries) {
     let oldestKey = null;
     let oldestTs = Infinity;
@@ -41,7 +76,9 @@ function evictOldestIfNeeded(map, maxEntries = MAX_STANDALONE_CLIENTS) {
     }
     if (oldestKey == null) break;
     map.delete(oldestKey);
+    evicted.push(oldestKey);
   }
+  return evicted;
 }
 
 export function continueTrackKey(track) {
@@ -122,29 +159,120 @@ function buildPoolView(pool, { tracks = false } = {}) {
   return view;
 }
 
-export function getClientContinuePool(runtime, clientId) {
+export function hydrateClientContinuePools(runtime, db) {
+  const store = getStandaloneStore(runtime);
+  const sqlite = resolveSqliteDb(db);
+  if (!store || !sqlite || store.hydratedDbs.has(sqlite)) return 0;
+
+  return withSqlite(() => {
+    ensureClientContinuePoolsTable(sqlite);
+    const rows = sqlite.prepare(`
+      SELECT client_id, pool_json, updated_at
+      FROM client_continue_pools
+      ORDER BY updated_at ASC
+    `).all();
+    store.hydratedDbs.add(sqlite);
+    const deleteStmt = sqlite.prepare(`DELETE FROM client_continue_pools WHERE client_id = ?`);
+    const upsertStmt = sqlite.prepare(`
+      INSERT INTO client_continue_pools (client_id, pool_json, updated_at)
+      VALUES (?, ?, ?)
+      ON CONFLICT(client_id) DO UPDATE SET
+        pool_json = excluded.pool_json,
+        updated_at = excluded.updated_at
+    `);
+
+    let loaded = 0;
+    for (const row of rows) {
+      const rawKey = typeof row?.client_id === 'string' ? row.client_id : '';
+      const id = normalizeClientId(rawKey);
+      if (!id) {
+        if (rawKey) deleteStmt.run(rawKey);
+        continue;
+      }
+      let pool;
+      try {
+        pool = JSON.parse(row.pool_json);
+      } catch {
+        deleteStmt.run(rawKey);
+        continue;
+      }
+      if (!isValidPool(pool)) {
+        deleteStmt.run(rawKey);
+        continue;
+      }
+      const rawUpdatedAt = Number(row.updated_at);
+      const updatedAt = Number.isFinite(rawUpdatedAt) && rawUpdatedAt > 0 ? rawUpdatedAt : Date.now();
+      if (rawKey !== id) {
+        deleteStmt.run(rawKey);
+      }
+      if (!store.clientPools.has(id)) {
+        store.clientPools.set(id, { pool, updatedAt });
+        loaded += 1;
+        if (rawKey !== id) {
+          upsertStmt.run(id, JSON.stringify(pool), updatedAt);
+        }
+      }
+    }
+
+    const evicted = evictOldestIfNeeded(store.clientPools);
+    for (const evictedId of evicted) {
+      deleteStmt.run(evictedId);
+    }
+    return loaded;
+  }, 0);
+}
+
+export function getClientContinuePool(runtime, clientId, { db = null } = {}) {
   const id = normalizeClientId(clientId);
   const store = getStandaloneStore(runtime);
   if (!id || !store) return null;
+  if (db) hydrateClientContinuePools(runtime, db);
   return store.clientPools.get(id)?.pool || null;
 }
 
-export function setClientContinuePool(runtime, clientId, pool, { now = Date.now } = {}) {
+export function setClientContinuePool(runtime, clientId, pool, { now = Date.now, db = null } = {}) {
   const id = normalizeClientId(clientId);
   const store = getStandaloneStore(runtime);
   if (!id || !store) return null;
+  if (db) hydrateClientContinuePools(runtime, db);
   store.clientCursors.delete(id);
+  const sqlite = resolveSqliteDb(db);
   if (!pool) {
     store.clientPools.delete(id);
+    if (sqlite) {
+      withSqlite(() => {
+        ensureClientContinuePoolsTable(sqlite);
+        sqlite.prepare(`DELETE FROM client_continue_pools WHERE client_id = ?`).run(id);
+      });
+    }
     return null;
   }
-  store.clientPools.set(id, { pool, updatedAt: now() });
-  evictOldestIfNeeded(store.clientPools);
+  const updatedAt = now();
+  store.clientPools.set(id, { pool, updatedAt });
+  const evicted = evictOldestIfNeeded(store.clientPools);
+  if (sqlite) {
+    withSqlite(() => {
+      ensureClientContinuePoolsTable(sqlite);
+      if (store.clientPools.has(id)) {
+        sqlite.prepare(`
+          INSERT INTO client_continue_pools (client_id, pool_json, updated_at)
+          VALUES (?, ?, ?)
+          ON CONFLICT(client_id) DO UPDATE SET
+            pool_json = excluded.pool_json,
+            updated_at = excluded.updated_at
+        `).run(id, JSON.stringify(pool), updatedAt);
+      }
+      if (evicted.length) {
+        const delStmt = sqlite.prepare(`DELETE FROM client_continue_pools WHERE client_id = ?`);
+        for (const evictedId of evicted) delStmt.run(evictedId);
+      }
+    });
+  }
   return pool;
 }
 
-export function continuePoolViewForClient(runtime, clientId, { tracks = false } = {}) {
-  return buildPoolView(getClientContinuePool(runtime, clientId), { tracks });
+export function continuePoolViewForClient(runtime, clientId, { tracks = false, db = null } = {}) {
+  return buildPoolView(getClientContinuePool(runtime, clientId, { db }), { tracks });
 }
 
 // 为手机独立端拉取下一批续播曲目：
@@ -157,12 +285,14 @@ export function takeContinueBatchForClient(runtime, clientId, {
   batchSize,
   random = Math.random,
   now = Date.now,
+  db = null,
 } = {}) {
   const id = normalizeClientId(clientId);
   const store = getStandaloneStore(runtime);
   if (!id || !store) {
     return { continued: false, tracks: [], reason: 'invalid_client', continuePool: null };
   }
+  if (db) hydrateClientContinuePools(runtime, db);
   const dedicated = store.clientPools.get(id)?.pool || null;
   const sourcePool = dedicated || runtime?.continuePool || null;
   if (!sourcePool?.tracks?.length) {
@@ -312,16 +442,21 @@ export function shuffleTracks(tracks, random = Math.random) {
   }
 }
 
+export function isValidPool(pool) {
+  if (!pool || typeof pool !== 'object' || Array.isArray(pool)) return false;
+  if (!Array.isArray(pool.tracks) || !pool.tracks.length || pool.tracks.length > 200) return false;
+  if (!pool.tracks.every(track => track && typeof track.kugouId === 'string' && track.kugouId)) return false;
+  if (!Number.isInteger(pool.cursor) || pool.cursor < 0 || pool.cursor > pool.tracks.length) return false;
+  if (!Number.isInteger(pool.batchSize) || pool.batchSize < 1 || pool.batchSize > 50) return false;
+  if (typeof pool.loop !== 'boolean' || typeof pool.shuffle !== 'boolean') return false;
+  if (!Number.isInteger(pool.continuedCount) || pool.continuedCount < 0) return false;
+  return true;
+}
+
 export function readContinuePool(db) {
   try {
     const pool = JSON.parse(db.getPref(CONTINUE_POOL_KEY) || 'null');
-    if (!pool || !Array.isArray(pool.tracks) || !pool.tracks.length || pool.tracks.length > 200) return null;
-    if (!pool.tracks.every(track => track && typeof track.kugouId === 'string' && track.kugouId)) return null;
-    if (!Number.isInteger(pool.cursor) || pool.cursor < 0 || pool.cursor > pool.tracks.length) return null;
-    if (!Number.isInteger(pool.batchSize) || pool.batchSize < 1 || pool.batchSize > 50) return null;
-    if (typeof pool.loop !== 'boolean' || typeof pool.shuffle !== 'boolean') return null;
-    if (!Number.isInteger(pool.continuedCount) || pool.continuedCount < 0) return null;
-    return pool;
+    return isValidPool(pool) ? pool : null;
   } catch {
     return null;
   }
