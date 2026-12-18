@@ -4,6 +4,7 @@ import { resolveTrack as defaultResolveTrack } from '../services/music.js';
 import {
   continuePoolView,
   continuePoolViewForClient,
+  isBusyDbError,
   saveContinuePool,
   setClientContinuePool,
   shuffleTracks,
@@ -38,7 +39,7 @@ export function mountContinuePoolRoutes(app, deps = {}) {
       res.json({
         ok: true,
         targetClientId,
-        continuePool: continuePoolViewForClient(getRuntime(), targetClientId, { tracks: true }),
+        continuePool: continuePoolViewForClient(getRuntime(), targetClientId, { tracks: true, db }),
       });
       return;
     }
@@ -98,13 +99,22 @@ export function mountContinuePoolRoutes(app, deps = {}) {
       const matched = tracks.map(({ title, artist, kugouId }) => ({ title, artist, kugouId }));
       if (pool.shuffle) shuffleTracks(pool.tracks, deps.random);
       if (targetClientId) {
-        setClientContinuePool(getRuntime(), targetClientId, pool);
-        const view = continuePoolViewForClient(getRuntime(), targetClientId);
+        const saved = setClientContinuePool(getRuntime(), targetClientId, pool, { db });
+        if (!saved.ok) {
+          res.status(saved.busy ? 503 : 500).json({ ok: false, error: '设置续播池失败，原续播池保留' });
+          return;
+        }
+        const view = continuePoolViewForClient(getRuntime(), targetClientId, { db });
         const delivery = normalizeClientDelivery(sendToClient(targetClientId, {
           type: 'continue-pool',
           targetClientId,
           continuePool: view,
         }));
+        if (delivery.ok === false) {
+          setClientContinuePool(getRuntime(), targetClientId, saved.prevPool ?? null, { db });
+          res.status(delivery.busy ? 503 : 500).json({ ok: false, error: '设置续播池失败，原续播池保留' });
+          return;
+        }
         res.json({
           ok: true,
           targetClientId,
@@ -121,8 +131,8 @@ export function mountContinuePoolRoutes(app, deps = {}) {
       getRuntime().continuePool = pool;
       broadcast({ type: 'continue-pool', continuePool: continuePoolView(getRuntime()) });
       res.json({ ok: true, continuePool: continuePoolView(getRuntime()), matched, failed });
-    } catch {
-      res.status(502).json({ ok: false, error: '设置续播池失败，原续播池保留' });
+    } catch (err) {
+      res.status(isBusyDbError(err) ? 503 : 502).json({ ok: false, error: '设置续播池失败，原续播池保留' });
     }
   };
   app.put('/api/continue-pool', set);
@@ -130,12 +140,32 @@ export function mountContinuePoolRoutes(app, deps = {}) {
   app.delete('/api/continue-pool', (req, res) => {
     const targetClientId = clip(req.query?.targetClientId ?? req.body?.targetClientId, 80);
     if (targetClientId) {
-      setClientContinuePool(getRuntime(), targetClientId, null);
-      sendToClient(targetClientId, { type: 'continue-pool', targetClientId, continuePool: null });
+      const removed = setClientContinuePool(getRuntime(), targetClientId, null, { db });
+      if (!removed.ok) {
+        res.status(removed.busy ? 503 : 500).json({ ok: false, targetClientId, error: '删除续播池失败，原续播池保留' });
+        return;
+      }
+      const delivery = normalizeClientDelivery(sendToClient(targetClientId, {
+        type: 'continue-pool',
+        targetClientId,
+        continuePool: null,
+      }));
+      if (delivery.ok === false) {
+        if (removed.prevPool) {
+          setClientContinuePool(getRuntime(), targetClientId, removed.prevPool, { db });
+        }
+        res.status(delivery.busy ? 503 : 500).json({ ok: false, targetClientId, error: '删除续播池失败，原续播池保留' });
+        return;
+      }
       res.json({ ok: true, targetClientId, continuePool: null });
       return;
     }
-    saveContinuePool(db, null);
+    try {
+      saveContinuePool(db, null);
+    } catch (err) {
+      res.status(isBusyDbError(err) ? 503 : 500).json({ ok: false, error: '删除续播池失败，原续播池保留' });
+      return;
+    }
     getRuntime().continuePool = null;
     broadcast({ type: 'continue-pool', continuePool: null });
     res.json({ ok: true, continuePool: null });

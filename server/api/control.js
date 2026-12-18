@@ -49,6 +49,19 @@ export function mountControlRoute(app, deps = {}) {
         value,
         ...(say ? { say } : {}),
       }));
+      if (delivery.ok === false) {
+        res.status(delivery.busy ? 503 : 500).json({
+          ok: false,
+          error: '离线暂存写入失败，请稍后重试',
+          command,
+          ...(command === 'loop' || command === 'auto-continue' ? { value } : {}),
+          targetClientId,
+          delivered: 0,
+          queued: false,
+          pending: delivery.pending,
+        });
+        return;
+      }
       res.json({
         ok: true,
         command,

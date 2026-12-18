@@ -322,7 +322,11 @@ let endFallbackTimer = null;
 let standaloneQueueGeneration = 0;
 let standaloneContinueInFlight = null;
 let standaloneEndPrefetch = null;
-let lastContinuePoolDefSig = '';
+let lastGlobalContinuePool = null;
+let lastGlobalContinuePoolDefSig = '';
+let lastDedicatedContinuePool = null;
+let lastDedicatedContinuePoolDefSig = '';
+let activeStandaloneContinuePoolScope = 'global';
 function markActivated() { userActivated = true; }
 
 function currentAudioToken() {
@@ -534,6 +538,45 @@ function continuePoolDefSignature(pool) {
   ].join('|');
 }
 
+function syncStandaloneContinuePoolFromResponse(data) {
+  if (!data || !('continuePool' in data)) {
+    if (data?.poolScope === 'client') activeStandaloneContinuePoolScope = 'client';
+    else if (data?.poolScope === 'global' || data?.poolScope === 'none') {
+      activeStandaloneContinuePoolScope = 'global';
+      lastDedicatedContinuePool = null;
+      lastDedicatedContinuePoolDefSig = '';
+    }
+    return activeStandaloneContinuePoolScope;
+  }
+  const pool = data.continuePool;
+  const sig = continuePoolDefSignature(pool);
+  if (data.poolScope === 'client') {
+    activeStandaloneContinuePoolScope = 'client';
+    lastDedicatedContinuePool = pool;
+    lastDedicatedContinuePoolDefSig = sig;
+    rememberQueueMeta({ continuePool: pool });
+    return 'client';
+  }
+  if (data.poolScope === 'global' || data.poolScope === 'none') {
+    activeStandaloneContinuePoolScope = 'global';
+    lastDedicatedContinuePool = null;
+    lastDedicatedContinuePoolDefSig = '';
+    lastGlobalContinuePool = pool;
+    lastGlobalContinuePoolDefSig = sig;
+    rememberQueueMeta({ continuePool: pool });
+    return 'global';
+  }
+  if (activeStandaloneContinuePoolScope === 'client') {
+    lastDedicatedContinuePool = pool;
+    lastDedicatedContinuePoolDefSig = sig;
+  } else {
+    lastGlobalContinuePool = pool;
+    lastGlobalContinuePoolDefSig = sig;
+  }
+  rememberQueueMeta({ continuePool: pool });
+  return activeStandaloneContinuePoolScope;
+}
+
 function prefetchStandaloneLoopTarget() {
   if (!state.standaloneLoop || state.queue.length <= 1) return;
   const loopIdx = findLoopStartIndex(state.queue);
@@ -572,6 +615,7 @@ function prefetchStandaloneQueueEnd() {
   const entry = {
     key,
     status: 'loading',
+    poolScope: activeStandaloneContinuePoolScope,
     tracks: [],
     continuePool: undefined,
     promise: null,
@@ -597,10 +641,10 @@ function prefetchStandaloneQueueEnd() {
     }
 
     if (standaloneEndPrefetch !== entry || currentStandaloneEndKey() !== key) return;
+    const resolvedScope = syncStandaloneContinuePoolFromResponse(data);
+    entry.poolScope = resolvedScope;
     if (data && 'continuePool' in data) {
       entry.continuePool = data.continuePool;
-      lastContinuePoolDefSig = continuePoolDefSignature(data.continuePool);
-      rememberQueueMeta({ continuePool: data.continuePool });
       renderQueuePanel();
     }
     const incoming = data?.ok && data?.continued && Array.isArray(data.tracks)
@@ -713,10 +757,7 @@ async function continueStandaloneQueue({ reason = 'ended', outcomeHint = 'switch
         }
 
         if (!queueStillMatches()) return false;
-        if (data && 'continuePool' in data) {
-          lastContinuePoolDefSig = continuePoolDefSignature(data.continuePool);
-          rememberQueueMeta({ continuePool: data.continuePool });
-        }
+        syncStandaloneContinuePoolFromResponse(data);
         if (data?.ok && data?.continued && Array.isArray(data.tracks) && data.tracks.length) {
           const incoming = data.tracks.filter(t => t && t.title);
           if (incoming.length) {
@@ -2151,22 +2192,67 @@ export function applyRuntime(runtime, { origin, targetClientId } = {}) {
   // 自己刚 POST 出去的状态又广播回来时，不再 play / pause / playIndex。
   if (isOwnEcho(origin, getClientId())) return;
   if (state.standalone) {
-    // 手机独立播放模式：始终同步续播池状态元数据以便队列面板展示；
-    // 但只在本端空队列且未进入定向点歌会话时顺手借用一次初始歌单，之后完全不受电脑端广播打断。
+    const isTargeted = Boolean(targetClientId && targetClientId === getClientId());
+    // 手机独立播放模式：按作用域隔离同步续播池元数据；
+    // 专属池预取批次不受无关全局 hello/state 广播清空，仅真实定向换池/删池才使旧预取失效；
+    // 仅在本端空队列且未进入定向点歌会话时顺手借用一次初始歌单，之后不受电脑端广播打断。
     if ('continuePool' in runtime) {
-      const nextSig = continuePoolDefSignature(runtime.continuePool);
-      const changed = nextSig !== lastContinuePoolDefSig;
-      lastContinuePoolDefSig = nextSig;
-      rememberQueueMeta({ continuePool: runtime.continuePool });
-      if (changed) clearStandaloneEndPrefetch();
-      if (state.queue.length) {
-        renderQueuePanel();
-        if (changed && audio && !audio.paused && !audio.ended) prefetchNextTrack();
+      if (isTargeted) {
+        if (runtime.continuePool) {
+          const nextSig = continuePoolDefSignature(runtime.continuePool);
+          const changed = activeStandaloneContinuePoolScope !== 'client'
+            || nextSig !== lastDedicatedContinuePoolDefSig
+            || Boolean(standaloneEndPrefetch && standaloneEndPrefetch.poolScope !== 'client');
+          activeStandaloneContinuePoolScope = 'client';
+          lastDedicatedContinuePool = runtime.continuePool;
+          lastDedicatedContinuePoolDefSig = nextSig;
+          rememberQueueMeta({ continuePool: runtime.continuePool });
+          if (changed) clearStandaloneEndPrefetch();
+          if (state.queue.length) {
+            renderQueuePanel();
+            if (changed && audio && !audio.paused && !audio.ended) prefetchNextTrack();
+          }
+        } else {
+          const hadDedicated = activeStandaloneContinuePoolScope === 'client'
+            || lastDedicatedContinuePool !== null
+            || lastDedicatedContinuePoolDefSig !== ''
+            || standaloneEndPrefetch?.poolScope === 'client';
+          activeStandaloneContinuePoolScope = 'global';
+          lastDedicatedContinuePool = null;
+          lastDedicatedContinuePoolDefSig = '';
+          rememberQueueMeta({ continuePool: lastGlobalContinuePool });
+          if (hadDedicated) clearStandaloneEndPrefetch();
+          if (state.queue.length) {
+            renderQueuePanel();
+            if (hadDedicated && audio && !audio.paused && !audio.ended) prefetchNextTrack();
+          }
+        }
+      } else {
+        const nextSig = continuePoolDefSignature(runtime.continuePool);
+        const globalChanged = lastGlobalContinuePoolDefSig
+          ? nextSig !== lastGlobalContinuePoolDefSig
+          : Boolean(runtime.continuePool);
+        lastGlobalContinuePool = runtime.continuePool;
+        lastGlobalContinuePoolDefSig = nextSig;
+        const usingDedicated = activeStandaloneContinuePoolScope === 'client'
+          || standaloneEndPrefetch?.poolScope === 'client';
+        if (!usingDedicated) {
+          rememberQueueMeta({ continuePool: runtime.continuePool });
+          if (globalChanged) clearStandaloneEndPrefetch();
+          if (state.queue.length) {
+            renderQueuePanel();
+            if (globalChanged && audio && !audio.paused && !audio.ended) prefetchNextTrack();
+          }
+        }
       }
     }
     if (!state.queue.length && !isStandaloneDirectSession() && Array.isArray(runtime.queue) && runtime.queue.length) {
       if ('activeAgent' in runtime) activeAgent = runtime.activeAgent || null;
-      rememberQueueMeta(runtime);
+      rememberQueueMeta(
+        activeStandaloneContinuePoolScope === 'client'
+          ? { ...runtime, continuePool: lastDedicatedContinuePool }
+          : runtime,
+      );
       state.queue = runtime.queue;
       state.offset = runtime.queueOffset || 0;
       const idx = Number.isFinite(runtime.index) ? runtime.index : 0;
@@ -2773,8 +2859,15 @@ async function bootCurrent({ silent = false, keepOverlay = false } = {}) {
     activeAgent = data.activeAgent || null;
     if (data.scene) paintScene(data.scene);
     paintHostChrome();
-    if ('continuePool' in data) lastContinuePoolDefSig = continuePoolDefSignature(data.continuePool);
-    rememberQueueMeta(data);
+    if ('continuePool' in data) {
+      lastGlobalContinuePool = data.continuePool;
+      lastGlobalContinuePoolDefSig = continuePoolDefSignature(data.continuePool);
+    }
+    rememberQueueMeta(
+      state.standalone && activeStandaloneContinuePoolScope === 'client'
+        ? { ...data, continuePool: lastDedicatedContinuePool }
+        : data,
+    );
     if (Number.isFinite(data.volume)) applyHeardVolume(data.volume);
     else ensurePlaybackVolume();
     // 服务端 volume 总是有限数字（默认 30），只有 volumeExplicit 才代表用户真的设过。

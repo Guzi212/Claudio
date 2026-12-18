@@ -3,7 +3,7 @@ import { applyRuntimePlayback, reportedQueueIndex } from '../queue-source.js';
 import { stateBroadcast } from '../runtime-events.js';
 import { activeContinueBoundary, continueFromPool, takeContinueBatchForClient } from '../continue-pool.js';
 
-export function mountRuntimeRoutes(app, { runtime, broadcast, db, statusOptions = () => ({}), canReportState = () => true }) {
+export function mountRuntimeRoutes(app, { runtime, broadcast, db, random, statusOptions = () => ({}), canReportState = () => true }) {
   for (const path of ['/api/status', '/api/now']) {
     app.get(path, (_req, res) => res.json(playbackStatus(runtime, statusOptions())));
   }
@@ -55,13 +55,29 @@ export function mountRuntimeRoutes(app, { runtime, broadcast, db, statusOptions 
       excludeIds: body.excludeIds || [],
       currentTrackId,
       batchSize: body.batchSize,
+      db,
+      ...(typeof random === 'function' ? { random } : {}),
     });
+    if (result.ok === false) {
+      res.status(result.busy ? 503 : 500).json({
+        ok: false,
+        clientId,
+        continued: false,
+        tracks: [],
+        reason: result.reason || 'storage_error',
+        ...(result.poolScope ? { poolScope: result.poolScope } : {}),
+        error: '续播池进度保存失败，请稍后重试',
+        continuePool: result.continuePool,
+      });
+      return;
+    }
     res.json({
       ok: true,
       clientId,
       continued: result.continued,
       tracks: result.tracks,
       ...(result.reason ? { reason: result.reason } : {}),
+      ...(result.poolScope ? { poolScope: result.poolScope } : {}),
       continuePool: result.continuePool,
     });
   });

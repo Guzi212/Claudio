@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { createRequire } from 'node:module';
 import { WebSocket } from 'ws';
 import { afterAll, afterEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -9,6 +10,9 @@ import {
   normalizeClientDelivery,
 } from '../server/client-inbox.js';
 import { createApp } from '../server/app.js';
+
+const require = createRequire(import.meta.url);
+const { DatabaseSync } = require('node:sqlite');
 import {
   buildSilentKeepaliveWavDataUrl,
   createWaitKeepalive,
@@ -196,6 +200,271 @@ describe('server/client-inbox 离线信箱单元测试', () => {
       queued: true,
       pending: 2,
     });
+  });
+});
+
+describe('server/client-inbox SQLite 持久化单元测试', () => {
+  const dirs = [];
+  const dbs = [];
+
+  afterEach(() => {
+    while (dbs.length) {
+      try { dbs.pop().close(); } catch { /* ignore */ }
+    }
+    while (dirs.length) {
+      fs.rmSync(dirs.pop(), { recursive: true, force: true });
+    }
+  });
+
+  function makeDbFile() {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'claudio-inbox-sqlite-'));
+    dirs.push(dir);
+    return path.join(dir, 'state.db');
+  }
+
+  function openRawDb(dbPath) {
+    const db = new DatabaseSync(dbPath);
+    db.exec('PRAGMA journal_mode = WAL');
+    dbs.push(db);
+    return db;
+  }
+
+  it('四类定向事件落盘并在重开库后恢复 pendingCount，drain 后清理且不再重放', () => {
+    const dbPath = makeDbFile();
+    let nowMs = 1_000_000;
+
+    const db1 = openRawDb(dbPath);
+    const inbox1 = createClientInbox({ db: db1, ttlMs: 15 * 60_000, now: () => nowMs });
+    inbox1.enqueue('phone-persist', { type: 'external-queue', mode: 'replace', tracks: [{ title: '纯音乐1' }], say: '请慢听' });
+    inbox1.enqueue('phone-persist', { type: 'continue-pool', continuePool: { name: '学习池', size: 2 } });
+    inbox1.enqueue('phone-persist', { type: 'client-control', command: 'auto-continue', value: true });
+    inbox1.enqueue('phone-persist', { type: 'host-reply', text: '祝修改顺利' });
+    expect(inbox1.pendingCount('phone-persist')).toBe(4);
+    db1.close();
+
+    // 模拟进程重启：时间流逝 1 分钟后打开新实例，pending 不清零
+    nowMs += 60_000;
+    const db2 = openRawDb(dbPath);
+    const inbox2 = createClientInbox({ db: db2, ttlMs: 15 * 60_000, now: () => nowMs });
+    expect(inbox2.pendingCount('phone-persist')).toBe(4);
+    expect(inbox2.peek('phone-persist').map(e => e.type)).toEqual([
+      'external-queue',
+      'continue-pool',
+      'client-control',
+      'host-reply',
+    ]);
+
+    const drained = inbox2.drain('phone-persist');
+    expect(drained).toHaveLength(4);
+    expect(inbox2.pendingCount('phone-persist')).toBe(0);
+    expect(db2.prepare('SELECT COUNT(*) AS n FROM client_inbox').get().n).toBe(0);
+    db2.close();
+
+    // 第三次重开库：已 drain 的记录不会复活
+    const db3 = openRawDb(dbPath);
+    const inbox3 = createClientInbox({ db: db3, ttlMs: 15 * 60_000, now: () => nowMs });
+    expect(inbox3.pendingCount('phone-persist')).toBe(0);
+    expect(inbox3.drain('phone-persist')).toEqual([]);
+  });
+
+  it('重启不延长原 TTL：部分过期剔除旧消息并更新库，全部过期在启动时自动清表', () => {
+    const dbPath = makeDbFile();
+    let nowMs = 1_000_000;
+    const ttlMs = 10 * 60_000;
+
+    const db1 = openRawDb(dbPath);
+    const inbox1 = createClientInbox({ db: db1, ttlMs, now: () => nowMs });
+    inbox1.enqueue('phone-ttl', { type: 'host-reply', text: '旧消息' });
+    nowMs += 6 * 60_000;
+    inbox1.enqueue('phone-ttl', { type: 'host-reply', text: '新消息' });
+    db1.close();
+
+    // 第 11 分钟重启：旧消息过期，新消息仍剩 4 分钟寿命（不会被延寿）
+    nowMs += 5 * 60_000;
+    const db2 = openRawDb(dbPath);
+    const inbox2 = createClientInbox({ db: db2, ttlMs, now: () => nowMs });
+    expect(inbox2.pendingCount('phone-ttl')).toBe(1);
+    expect(inbox2.peek('phone-ttl')).toEqual([{ type: 'host-reply', text: '新消息' }]);
+    const stored = db2.prepare('SELECT items_json FROM client_inbox WHERE client_id = ?').get('phone-ttl');
+    expect(JSON.parse(stored.items_json)).toHaveLength(1);
+    db2.close();
+
+    // 第 17 分钟再重启：新消息也过期，启动时清掉残留行
+    nowMs += 6 * 60_000;
+    const db3 = openRawDb(dbPath);
+    const inbox3 = createClientInbox({ db: db3, ttlMs, now: () => nowMs });
+    expect(inbox3.pendingCount('phone-ttl')).toBe(0);
+    expect(db3.prepare('SELECT COUNT(*) AS n FROM client_inbox').get().n).toBe(0);
+  });
+
+  it('支持跨重启队列合并、requeueFront 落盘、maxClients 淘汰删库与损坏 JSON 自愈', () => {
+    const dbPath = makeDbFile();
+    let nowMs = 5_000_000;
+
+    const db1 = openRawDb(dbPath);
+    const inbox1 = createClientInbox({ db: db1, maxPerClient: 3, maxClients: 2, now: () => nowMs });
+    inbox1.enqueue('phone-merge', { type: 'external-queue', mode: 'replace', tracks: [{ title: 'A' }], say: '先听 A' });
+    db1.close();
+
+    // 重启后追加 append，与持久化中的 replace 合并
+    nowMs += 1000;
+    const db2 = openRawDb(dbPath);
+    const inbox2 = createClientInbox({ db: db2, maxPerClient: 3, maxClients: 2, now: () => nowMs });
+    inbox2.enqueue('phone-merge', { type: 'external-queue', mode: 'append', tracks: [{ title: 'B' }], say: '补上 B' });
+    const merged = inbox2.drain('phone-merge');
+    expect(merged).toHaveLength(1);
+    expect(merged[0].tracks.map(t => t.title)).toEqual(['A', 'B']);
+    expect(merged[0].say).toBe('补上 B');
+
+    // requeueFront 持久化并在下次重启读回
+    nowMs += 1000;
+    inbox2.requeueFront('phone-merge', [{ type: 'host-reply', text: '未发尾部' }]);
+    // 超出 maxClients=2 时同步清理 SQLite 中被淘汰客户端
+    nowMs += 1000;
+    inbox2.enqueue('phone-B', { type: 'host-reply', text: 'B-1' });
+    nowMs += 1000;
+    inbox2.enqueue('phone-C', { type: 'host-reply', text: 'C-1' });
+    expect(db2.prepare('SELECT client_id FROM client_inbox ORDER BY client_id').all().map(r => r.client_id)).toEqual([
+      'phone-B',
+      'phone-C',
+    ]);
+    db2.close();
+
+    // 写入损坏行验证启动容错与自动清理
+    const db3 = openRawDb(dbPath);
+    db3.prepare('INSERT INTO client_inbox (client_id, items_json, updated_at, expires_at) VALUES (?, ?, ?, ?)')
+      .run('corrupt-client', '{not-json', nowMs, nowMs + 60_000);
+    db3.prepare('INSERT INTO client_inbox (client_id, items_json, updated_at, expires_at) VALUES (?, ?, ?, ?)')
+      .run('   ', '[]', nowMs, nowMs + 60_000);
+    const inbox3 = createClientInbox({ db: db3, maxPerClient: 3, maxClients: 2, now: () => nowMs });
+    expect(inbox3.pendingCount('phone-B')).toBe(1);
+    expect(inbox3.pendingCount('phone-C')).toBe(1);
+    expect(db3.prepare('SELECT client_id FROM client_inbox ORDER BY client_id').all().map(r => r.client_id)).toEqual([
+      'phone-B',
+      'phone-C',
+    ]);
+  });
+
+  it('数据库已关闭时构造或后续 prune/enqueue 均静默降级为纯内存，不抛错也不刷 warn', () => {
+    const dbPath = makeDbFile();
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const db1 = openRawDb(dbPath);
+      const inbox1 = createClientInbox({ db: db1 });
+      db1.close();
+      expect(() => inbox1.prune()).not.toThrow();
+      expect(inbox1.enqueue('phone-closed', { type: 'host-reply', text: 'still-ok' })).toMatchObject({
+        queued: true,
+        pending: 1,
+      });
+
+      const db2 = openRawDb(dbPath);
+      db2.close();
+      const inbox2 = createClientInbox({ db: db2 });
+      expect(inbox2.enqueue('phone-closed-init', { type: 'host-reply', text: 'ok' })).toMatchObject({
+        queued: true,
+        pending: 1,
+      });
+      expect(warnSpy).not.toHaveBeenCalled();
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
+  it('双连接写锁下 enqueue / replace / append / 淘汰 / claim / drain / requeueFront 不推进内存状态，解锁后可重试成功，未配置持久化仍正常返回 ok: true', () => {
+    const memInbox = createClientInbox({ db: null });
+    expect(memInbox.enqueue('phone-mem', { type: 'host-reply', text: 'mem-1' })).toMatchObject({
+      ok: true,
+      queued: true,
+      persisted: false,
+      pending: 1,
+    });
+    expect(memInbox.claim('phone-mem')).toMatchObject({
+      ok: true,
+      persisted: false,
+      events: [{ type: 'host-reply', text: 'mem-1' }],
+    });
+
+    const dbPath = makeDbFile();
+    let nowMs = 10_000;
+    const db1 = openRawDb(dbPath);
+    const inbox = createClientInbox({ db: db1, maxPerClient: 5, maxClients: 2, now: () => nowMs });
+
+    nowMs += 100;
+    inbox.enqueue('phone-old', { type: 'host-reply', text: 'old-1' });
+    nowMs += 100;
+    inbox.enqueue('phone-lock', { type: 'host-reply', text: 'reply-keep' });
+    nowMs += 100;
+    inbox.enqueue('phone-lock', { type: 'external-queue', mode: 'replace', tracks: [{ title: 'R1' }], say: '原歌单' });
+    expect(inbox.pendingCount('phone-lock')).toBe(2);
+
+    const lockDb = openRawDb(dbPath);
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      lockDb.exec('BEGIN IMMEDIATE');
+      try {
+        nowMs += 100;
+        const blockedNormal = inbox.enqueue('phone-lock', { type: 'host-reply', text: 'blocked' });
+        expect(blockedNormal).toMatchObject({ ok: false, queued: false, busy: true });
+
+        const blockedReplace = inbox.enqueue('phone-lock', {
+          type: 'external-queue',
+          mode: 'replace',
+          tracks: [{ title: 'R2' }],
+        });
+        expect(blockedReplace).toMatchObject({ ok: false, queued: false, busy: true });
+
+        const blockedAppend = inbox.enqueue('phone-lock', {
+          type: 'external-queue',
+          mode: 'append',
+          tracks: [{ title: 'A1' }],
+          say: '合并覆盖失败',
+        });
+        expect(blockedAppend).toMatchObject({ ok: false, queued: false, busy: true });
+
+        const blockedEvict = inbox.enqueue('phone-new', { type: 'host-reply', text: 'evict-trigger' });
+        expect(blockedEvict).toMatchObject({ ok: false, queued: false, busy: true });
+        expect(inbox.pendingCount('phone-old')).toBe(1);
+        expect(inbox.pendingCount('phone-new')).toBe(0);
+
+        const blockedRequeue = inbox.requeueFront('phone-lock', [{ type: 'host-reply', text: 'front-fail' }]);
+        expect(blockedRequeue).toMatchObject({ ok: false, requeued: 0, busy: true });
+
+        const blockedClaim = inbox.claim('phone-lock');
+        expect(blockedClaim).toMatchObject({ ok: false, events: [], busy: true });
+        expect(inbox.drain('phone-lock')).toEqual([]);
+
+        expect(inbox.pendingCount('phone-lock')).toBe(2);
+        expect(inbox.peek('phone-lock')).toEqual([
+          { type: 'host-reply', text: 'reply-keep' },
+          { type: 'external-queue', mode: 'replace', tracks: [{ title: 'R1' }], say: '原歌单' },
+        ]);
+        expect(db1.prepare('SELECT COUNT(*) AS n FROM client_inbox WHERE client_id = ?').get('phone-lock').n).toBe(1);
+      } finally {
+        try { lockDb.exec('ROLLBACK'); } catch { /* ignore */ }
+      }
+    } finally {
+      warnSpy.mockRestore();
+    }
+
+    // 解锁后重试：requeueFront 与 claim 均写库并更新内存
+    const okRequeue = inbox.requeueFront('phone-lock', [{ type: 'host-reply', text: 'front-ok' }]);
+    expect(okRequeue).toMatchObject({ ok: true, requeued: 1, pending: 3, persisted: true });
+
+    const okClaim = inbox.claim('phone-lock');
+    expect(okClaim.ok).toBe(true);
+    expect(okClaim.persisted).toBe(true);
+    expect(okClaim.events.map(e => e.type)).toEqual(['host-reply', 'host-reply', 'external-queue']);
+    expect(okClaim.events[0].text).toBe('front-ok');
+    expect(inbox.pendingCount('phone-lock')).toBe(0);
+    expect(db1.prepare('SELECT COUNT(*) AS n FROM client_inbox WHERE client_id = ?').get('phone-lock').n).toBe(0);
+    db1.close();
+
+    // 重开库不再重放
+    const db2 = openRawDb(dbPath);
+    const inbox2 = createClientInbox({ db: db2, now: () => nowMs });
+    expect(inbox2.pendingCount('phone-lock')).toBe(0);
+    expect(inbox2.claim('phone-lock')).toMatchObject({ ok: true, events: [] });
   });
 });
 
@@ -439,6 +708,791 @@ describe('服务端真实 HTTP + WebSocket 离线暂存与重连补发集成测�
     const replay = await reconnected.waitFor(m => m.type === 'external-queue');
     expect(replay.say).toBe('僵死回收后暂存成功');
     expect(replay.tracks.map(t => t.title)).toEqual(['晴天']);
+  });
+});
+
+describe('服务端重启后 SQLite 离线暂存补发与独立端续播池恢复集成测试', () => {
+  const activeCleanups = [];
+  const tmpDirs = [];
+
+  afterEach(async () => {
+    while (activeCleanups.length) {
+      const fn = activeCleanups.pop();
+      try { await fn(); } catch { /* ignore */ }
+    }
+    while (tmpDirs.length) {
+      fs.rmSync(tmpDirs.pop(), { recursive: true, force: true });
+    }
+  });
+
+  function openSqliteTestDb(dbPath) {
+    const raw = new DatabaseSync(dbPath);
+    raw.exec('PRAGMA journal_mode = WAL');
+    raw.exec(`
+      CREATE TABLE IF NOT EXISTS prefs (key TEXT PRIMARY KEY, value TEXT);
+      CREATE TABLE IF NOT EXISTS plays (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        kugou_id TEXT, title TEXT NOT NULL, artist TEXT NOT NULL,
+        reason TEXT, source TEXT NOT NULL DEFAULT 'claude',
+        quality TEXT NOT NULL DEFAULT 'normal', agent_id TEXT, ts INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS feedback (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        kind TEXT NOT NULL, kugou_id TEXT, title TEXT, artist TEXT, ts INTEGER NOT NULL
+      );
+    `);
+    const getPrefStmt = raw.prepare('SELECT value FROM prefs WHERE key = ?');
+    const setPrefStmt = raw.prepare(
+      'INSERT INTO prefs (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value',
+    );
+    const delPrefStmt = raw.prepare('DELETE FROM prefs WHERE key = ?');
+    return {
+      raw,
+      getPref: key => getPrefStmt.get(key)?.value ?? null,
+      setPref: (key, value) => setPrefStmt.run(key, value == null ? null : String(value)),
+      delPref: key => delPrefStmt.run(key),
+      addPlay: vi.fn(),
+      addFeedback: vi.fn(),
+      addVolumeObservation: vi.fn(),
+      close: () => raw.close(),
+    };
+  }
+
+  async function startSqliteServer(rootDir, dbPath, extraOptions = {}) {
+    const db = openSqliteTestDb(dbPath);
+    const instance = createApp({
+      db,
+      rootDir,
+      resolveTrack: vi.fn(async want => fakeSong(want.title, want.artist || '纯音乐人')),
+      synthesize: vi.fn(async () => null),
+      wsPingIntervalMs: extraOptions.wsPingIntervalMs ?? 60_000,
+      ...extraOptions,
+    });
+    await new Promise(resolve => instance.server.listen(0, '127.0.0.1', resolve));
+    const addr = instance.server.address();
+    const port = typeof addr === 'object' && addr ? addr.port : 0;
+    const baseUrl = `http://127.0.0.1:${port}`;
+    const wsUrl = `ws://127.0.0.1:${port}/stream`;
+
+    let stopped = false;
+    const stop = async () => {
+      if (stopped) return;
+      stopped = true;
+      instance.stopBackground();
+      for (const client of instance.wss.clients) {
+        try { client.terminate(); } catch { /* ignore */ }
+      }
+      await new Promise(res => instance.wss.close(() => res()));
+      await new Promise(res => instance.server.close(() => res()));
+      try { db.close(); } catch { /* ignore */ }
+    };
+    activeCleanups.push(stop);
+
+    return { ...instance, db, baseUrl, wsUrl, stop };
+  }
+
+  async function reqJson(url, method, body) {
+    const res = await fetch(url, {
+      method,
+      headers: { 'Content-Type': 'application/json' },
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+    });
+    return { status: res.status, body: await res.json() };
+  }
+
+  it('手机离线推送队列/专属续播池/控制/say 后经历多次后端重启，pending 连续累加且重连后按序补发并可继续拉取专属续播池', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'claudio-restart-e2e-'));
+    tmpDirs.push(tmpDir);
+    const dbPath = path.join(tmpDir, 'state.db');
+
+    // 实例 1：手机离线时推 4 类定向事件
+    const srv1 = await startSqliteServer(tmpDir, dbPath);
+    const q1 = await reqJson(`${srv1.baseUrl}/api/queue/external`, 'POST', {
+      targetClientId: 'phone-restart-1',
+      mode: 'replace',
+      say: '图书馆纯音乐准备好了',
+      tracks: [{ title: '轻风', artist: '钢琴' }],
+    });
+    expect(q1.status).toBe(200);
+    expect(q1.body.queue).toMatchObject({ targetClientId: 'phone-restart-1', delivered: 0, queued: true, pending: 1 });
+
+    const p1 = await reqJson(`${srv1.baseUrl}/api/continue-pool`, 'PUT', {
+      targetClientId: 'phone-restart-1',
+      name: '手机图书馆池',
+      batchSize: 2,
+      tracks: [{ title: '池曲1', artist: 'A' }, { title: '池曲2', artist: 'B' }],
+    });
+    expect(p1.status).toBe(200);
+    expect(p1.body).toMatchObject({ ok: true, targetClientId: 'phone-restart-1', delivered: 0, queued: true, pending: 2 });
+
+    const c1 = await reqJson(`${srv1.baseUrl}/api/control`, 'POST', {
+      targetClientId: 'phone-restart-1',
+      command: 'auto-continue',
+      value: true,
+    });
+    expect(c1.status).toBe(200);
+    expect(c1.body).toMatchObject({ ok: true, targetClientId: 'phone-restart-1', delivered: 0, queued: true, pending: 3 });
+
+    const r1 = await reqJson(`${srv1.baseUrl}/api/host/reply`, 'POST', {
+      targetClientId: 'phone-restart-1',
+      text: '已静音待命',
+    });
+    expect(r1.status).toBe(200);
+    expect(r1.body).toMatchObject({ ok: true, targetClientId: 'phone-restart-1', delivered: 0, queued: true, pending: 4 });
+    await srv1.stop();
+
+    // 重启 1（实例 2）：pending 保持 4 不清零，专属续播池仍在，继续推第 5 条变成 pending: 5
+    const srv2 = await startSqliteServer(tmpDir, dbPath);
+    expect(srv2.clientInbox.pendingCount('phone-restart-1')).toBe(4);
+    const poolGet2 = await reqJson(`${srv2.baseUrl}/api/continue-pool?targetClientId=phone-restart-1`, 'GET');
+    expect(poolGet2.status).toBe(200);
+    expect(poolGet2.body.continuePool).toMatchObject({ name: '手机图书馆池', size: 2 });
+
+    const r2 = await reqJson(`${srv2.baseUrl}/api/host/reply`, 'POST', {
+      targetClientId: 'phone-restart-1',
+      text: '重启后追加的口播',
+    });
+    expect(r2.status).toBe(200);
+    expect(r2.body).toMatchObject({ ok: true, targetClientId: 'phone-restart-1', delivered: 0, queued: true, pending: 5 });
+    await srv2.stop();
+
+    // 重启 2（实例 3）：桌面端先在线（隔离不被污染），手机重连 identify 后按序收到全部 5 条并能继续拉取专属续播池
+    const srv3 = await startSqliteServer(tmpDir, dbPath);
+    const desktop = await connectWs(srv3.wsUrl);
+    activeCleanups.push(() => desktop.close());
+    await desktop.waitFor(m => m.type === 'hello');
+    desktop.send({ type: 'identify', clientId: 'desktop-pc', kind: 'electron' });
+    await desktop.waitFor(m => m.type === 'leader' && m.leader?.clientId === 'desktop-pc');
+    expect(srv3.runtime.queue).toEqual([]);
+    expect(srv3.runtime.continuePool).toBeNull();
+
+    const phone = await connectWs(srv3.wsUrl);
+    activeCleanups.push(() => phone.close());
+    await phone.waitFor(m => m.type === 'hello');
+    phone.send({ type: 'identify', clientId: 'phone-restart-1', kind: 'pwa', standalone: true });
+
+    const eqMsg = await phone.waitFor(m => m.type === 'external-queue');
+    const poolMsg = await phone.waitFor(m => m.type === 'continue-pool');
+    const ctrlMsg = await phone.waitFor(m => m.type === 'client-control');
+    const replyMsg1 = await phone.waitFor(m => m.type === 'host-reply' && m.text === '已静音待命');
+    const replyMsg2 = await phone.waitFor(m => m.type === 'host-reply' && m.text === '重启后追加的口播');
+
+    expect(eqMsg.say).toBe('图书馆纯音乐准备好了');
+    expect(eqMsg.tracks.map(t => t.title)).toEqual(['轻风']);
+    expect(poolMsg.continuePool.name).toBe('手机图书馆池');
+    expect(ctrlMsg).toMatchObject({ command: 'auto-continue', value: true });
+    expect(replyMsg1.text).toBe('已静音待命');
+    expect(replyMsg2.text).toBe('重启后追加的口播');
+    expect(srv3.clientInbox.pendingCount('phone-restart-1')).toBe(0);
+    expect(desktop.messages.some(m => m.type === 'external-queue' || m.type === 'continue-pool' || m.type === 'host-reply')).toBe(false);
+
+    const contRes = await reqJson(`${srv3.baseUrl}/api/runtime/continue`, 'POST', {
+      clientId: 'phone-restart-1',
+      excludeIds: [],
+    });
+    expect(contRes.status).toBe(200);
+    expect(contRes.body.continued).toBe(true);
+    expect(contRes.body.tracks.map(t => t.title)).toEqual(['池曲1', '池曲2']);
+
+    await phone.close();
+    await desktop.close();
+    await srv3.stop();
+
+    // 重启 3（实例 4）：重连不再重复补发，删除专属续播池后重启不再复活
+    const srv4 = await startSqliteServer(tmpDir, dbPath);
+    const phoneAgain = await connectWs(srv4.wsUrl);
+    activeCleanups.push(() => phoneAgain.close());
+    await phoneAgain.waitFor(m => m.type === 'hello');
+    phoneAgain.send({ type: 'identify', clientId: 'phone-restart-1', kind: 'pwa', standalone: true });
+    await new Promise(r => setTimeout(r, 80));
+    expect(phoneAgain.messages.some(m => m.type === 'external-queue' || m.type === 'continue-pool' || m.type === 'host-reply')).toBe(false);
+
+    const delPool = await reqJson(`${srv4.baseUrl}/api/continue-pool?targetClientId=phone-restart-1`, 'DELETE');
+    expect(delPool.status).toBe(200);
+    expect(delPool.body).toEqual({ ok: true, targetClientId: 'phone-restart-1', continuePool: null });
+    await phoneAgain.close();
+    await srv4.stop();
+
+    const srv5 = await startSqliteServer(tmpDir, dbPath);
+    const afterDel = await reqJson(`${srv5.baseUrl}/api/continue-pool?targetClientId=phone-restart-1`, 'GET');
+    expect(afterDel.status).toBe(200);
+    expect(afterDel.body.continuePool).toBeNull();
+    await srv5.stop();
+  });
+
+  it('跨重启超过 TTL 后手机重连不再收到过期歌单且数据库记录被清理', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'claudio-restart-ttl-'));
+    tmpDirs.push(tmpDir);
+    const dbPath = path.join(tmpDir, 'state.db');
+
+    let fakeNow = 2_000_000;
+    const srv1 = await startSqliteServer(tmpDir, dbPath, {
+      inboxTtlMs: 5_000,
+      now: () => fakeNow,
+    });
+    const pushed = await reqJson(`${srv1.baseUrl}/api/queue/external`, 'POST', {
+      targetClientId: 'phone-restart-ttl',
+      mode: 'replace',
+      tracks: [{ title: '会过期曲', artist: 'X' }],
+    });
+    expect(pushed.status).toBe(200);
+    expect(pushed.body.queue).toMatchObject({ delivered: 0, queued: true, pending: 1 });
+    await srv1.stop();
+
+    fakeNow += 6_000;
+    const srv2 = await startSqliteServer(tmpDir, dbPath, {
+      inboxTtlMs: 5_000,
+      now: () => fakeNow,
+    });
+    const phone = await connectWs(srv2.wsUrl);
+    activeCleanups.push(() => phone.close());
+    await phone.waitFor(m => m.type === 'hello');
+    phone.send({ type: 'identify', clientId: 'phone-restart-ttl', kind: 'pwa', standalone: true });
+    await new Promise(r => setTimeout(r, 80));
+    expect(phone.messages.some(m => m.type === 'external-queue')).toBe(false);
+    expect(srv2.db.raw.prepare('SELECT COUNT(*) AS n FROM client_inbox').get().n).toBe(0);
+    await phone.close();
+    await srv2.stop();
+  });
+
+  function openLockDb(dbPath) {
+    const lockRaw = new DatabaseSync(dbPath);
+    const cleanup = () => {
+      try { lockRaw.exec('ROLLBACK'); } catch { /* ignore */ }
+      try { lockRaw.close(); } catch { /* ignore */ }
+    };
+    activeCleanups.push(cleanup);
+    return {
+      lock: () => lockRaw.exec('BEGIN IMMEDIATE'),
+      unlock: () => { try { lockRaw.exec('ROLLBACK'); } catch { /* ignore */ } },
+      close: cleanup,
+    };
+  }
+
+  it('P1-1：写锁下 identify 不提前发送，解锁有限重试补发一次且重启不重发；超限停发后重连补发一次', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'claudio-lock-flush-'));
+    tmpDirs.push(tmpDir);
+    const dbPath = path.join(tmpDir, 'state.db');
+    const lockDb = openLockDb(dbPath);
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    try {
+      // 场景 A：离线专属池 + next 在写锁下 identify 不发送，解锁后有限重试补发一次，重启不重发
+      const srv1 = await startSqliteServer(tmpDir, dbPath, {
+        inboxFlushRetryDelaysMs: [20, 40, 80],
+      });
+      const poolPut = await reqJson(`${srv1.baseUrl}/api/continue-pool`, 'PUT', {
+        targetClientId: 'phone-lock-retry',
+        name: '锁测试池',
+        tracks: [{ title: '锁池1' }, { title: '锁池2' }],
+      });
+      expect(poolPut.status).toBe(200);
+      const ctrlPost = await reqJson(`${srv1.baseUrl}/api/control`, 'POST', {
+        targetClientId: 'phone-lock-retry',
+        command: 'next',
+      });
+      expect(ctrlPost.status).toBe(200);
+      expect(ctrlPost.body.pending).toBe(2);
+
+      lockDb.lock();
+      const phoneA = await connectWs(srv1.wsUrl);
+      activeCleanups.push(() => phoneA.close());
+      await phoneA.waitFor(m => m.type === 'hello');
+      phoneA.send({ type: 'identify', clientId: 'phone-lock-retry', kind: 'pwa', standalone: true });
+      await new Promise(r => setTimeout(r, 45));
+
+      // 写锁期间：未收到任何离线消息，内存与数据库均保留 2 条待发
+      expect(phoneA.messages.some(m => m.type === 'continue-pool' || m.type === 'client-control')).toBe(false);
+      expect(srv1.clientInbox.pendingCount('phone-lock-retry')).toBe(2);
+      expect(srv1.db.raw.prepare('SELECT COUNT(*) AS n FROM client_inbox WHERE client_id = ?').get('phone-lock-retry').n).toBe(1);
+
+      // 释放写锁后：有限重试自动补发且仅补发 1 次
+      lockDb.unlock();
+      const replayedPool = await phoneA.waitFor(m => m.type === 'continue-pool');
+      const replayedNext = await phoneA.waitFor(m => m.type === 'client-control' && m.command === 'next');
+      expect(replayedPool.continuePool.name).toBe('锁测试池');
+      expect(replayedNext.command).toBe('next');
+      await new Promise(r => setTimeout(r, 60));
+      expect(phoneA.messages.filter(m => m.type === 'client-control' && m.command === 'next')).toHaveLength(1);
+      expect(srv1.clientInbox.pendingCount('phone-lock-retry')).toBe(0);
+      expect(srv1.db.raw.prepare('SELECT COUNT(*) AS n FROM client_inbox WHERE client_id = ?').get('phone-lock-retry').n).toBe(0);
+
+      await phoneA.close();
+      await srv1.stop();
+
+      // 重启后再连：不重发
+      const srv2 = await startSqliteServer(tmpDir, dbPath);
+      const phoneA2 = await connectWs(srv2.wsUrl);
+      activeCleanups.push(() => phoneA2.close());
+      await phoneA2.waitFor(m => m.type === 'hello');
+      phoneA2.send({ type: 'identify', clientId: 'phone-lock-retry', kind: 'pwa', standalone: true });
+      await new Promise(r => setTimeout(r, 80));
+      expect(phoneA2.messages.some(m => m.type === 'continue-pool' || m.type === 'client-control')).toBe(false);
+      await phoneA2.close();
+      await srv2.stop();
+
+      // 场景 B：写锁持续超过重试上限后停止重试，解锁后重连补发一次、再重启不重发
+      const srv3 = await startSqliteServer(tmpDir, dbPath, {
+        inboxFlushRetryDelaysMs: [15, 25],
+      });
+      const ctrl2 = await reqJson(`${srv3.baseUrl}/api/control`, 'POST', {
+        targetClientId: 'phone-lock-exhaust',
+        command: 'next',
+      });
+      expect(ctrl2.status).toBe(200);
+      expect(ctrl2.body.pending).toBe(1);
+
+      lockDb.lock();
+      const phoneB1 = await connectWs(srv3.wsUrl);
+      activeCleanups.push(() => phoneB1.close());
+      await phoneB1.waitFor(m => m.type === 'hello');
+      phoneB1.send({ type: 'identify', clientId: 'phone-lock-exhaust', kind: 'pwa', standalone: true });
+      await new Promise(r => setTimeout(r, 90));
+      expect(phoneB1.messages.some(m => m.type === 'client-control')).toBe(false);
+      expect(srv3.clientInbox.pendingCount('phone-lock-exhaust')).toBe(1);
+
+      await phoneB1.close();
+      lockDb.unlock();
+      await new Promise(r => setTimeout(r, 30));
+
+      const phoneB2 = await connectWs(srv3.wsUrl);
+      activeCleanups.push(() => phoneB2.close());
+      await phoneB2.waitFor(m => m.type === 'hello');
+      phoneB2.send({ type: 'identify', clientId: 'phone-lock-exhaust', kind: 'pwa', standalone: true });
+      const nextOnce = await phoneB2.waitFor(m => m.type === 'client-control' && m.command === 'next');
+      expect(nextOnce.command).toBe('next');
+      expect(srv3.clientInbox.pendingCount('phone-lock-exhaust')).toBe(0);
+      await phoneB2.close();
+      await srv3.stop();
+
+      const srv4 = await startSqliteServer(tmpDir, dbPath);
+      const phoneB3 = await connectWs(srv4.wsUrl);
+      activeCleanups.push(() => phoneB3.close());
+      await phoneB3.waitFor(m => m.type === 'hello');
+      phoneB3.send({ type: 'identify', clientId: 'phone-lock-exhaust', kind: 'pwa', standalone: true });
+      await new Promise(r => setTimeout(r, 80));
+      expect(phoneB3.messages.some(m => m.type === 'client-control')).toBe(false);
+      await phoneB3.close();
+      await srv4.stop();
+    } finally {
+      lockDb.close();
+      warnSpy.mockRestore();
+    }
+  });
+
+  it('P1-1：写锁下 DELETE/PUT 专属池、离线入队/替换及续播推进均返回 503 且不推进内存，解锁重试后状态一致且删除不复活', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'claudio-lock-api-'));
+    tmpDirs.push(tmpDir);
+    const dbPath = path.join(tmpDir, 'state.db');
+    const lockDb = openLockDb(dbPath);
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    try {
+      const srv1 = await startSqliteServer(tmpDir, dbPath);
+      const putOk = await reqJson(`${srv1.baseUrl}/api/continue-pool`, 'PUT', {
+        targetClientId: 'phone-pool-lock',
+        name: '原始专属池',
+        loop: false,
+        batchSize: 1,
+        tracks: [{ title: '锁池A' }, { title: '锁池B' }],
+      });
+      expect(putOk.status).toBe(200);
+      const eqOk = await reqJson(`${srv1.baseUrl}/api/queue/external`, 'POST', {
+        targetClientId: 'phone-pool-lock',
+        mode: 'replace',
+        tracks: [{ title: '锁前曲' }],
+      });
+      expect(eqOk.status).toBe(200);
+      const inboxSnapshotBefore = structuredClone(srv1.clientInbox.peek('phone-pool-lock'));
+
+      lockDb.lock();
+
+      const delFail = await reqJson(`${srv1.baseUrl}/api/continue-pool?targetClientId=phone-pool-lock`, 'DELETE');
+      expect(delFail.status).toBe(503);
+      expect(delFail.body.ok).toBe(false);
+
+      const getAfterDelFail = await reqJson(`${srv1.baseUrl}/api/continue-pool?targetClientId=phone-pool-lock`, 'GET');
+      expect(getAfterDelFail.status).toBe(200);
+      expect(getAfterDelFail.body.continuePool.tracks.map(t => t.title)).toEqual(['锁池A', '锁池B']);
+
+      const putFail = await reqJson(`${srv1.baseUrl}/api/continue-pool`, 'PUT', {
+        targetClientId: 'phone-pool-lock',
+        name: '失败替换池',
+        tracks: [{ title: '篡改曲' }],
+      });
+      expect(putFail.status).toBe(503);
+      expect(putFail.body.ok).toBe(false);
+
+      const getAfterPutFail = await reqJson(`${srv1.baseUrl}/api/continue-pool?targetClientId=phone-pool-lock`, 'GET');
+      expect(getAfterPutFail.body.continuePool).toMatchObject({ name: '原始专属池', size: 2 });
+      expect(getAfterPutFail.body.continuePool.tracks.map(t => t.title)).toEqual(['锁池A', '锁池B']);
+
+      const ctrlFail = await reqJson(`${srv1.baseUrl}/api/control`, 'POST', {
+        targetClientId: 'phone-pool-lock',
+        command: 'next',
+      });
+      expect(ctrlFail.status).toBe(503);
+      expect(ctrlFail.body).toMatchObject({ ok: false, queued: false });
+
+      const replyFail = await reqJson(`${srv1.baseUrl}/api/host/reply`, 'POST', {
+        targetClientId: 'phone-pool-lock',
+        text: '锁住的回复',
+      });
+      expect(replyFail.status).toBe(503);
+      expect(replyFail.body).toMatchObject({ ok: false, queued: false });
+
+      const eqFail = await reqJson(`${srv1.baseUrl}/api/queue/external`, 'POST', {
+        targetClientId: 'phone-pool-lock',
+        mode: 'replace',
+        tracks: [{ title: '锁住的新歌单' }],
+      });
+      expect(eqFail.status).toBe(503);
+      expect(eqFail.body.ok).toBe(false);
+      expect(eqFail.body.queue).toMatchObject({ queued: false, delivered: 0 });
+      expect(srv1.clientInbox.peek('phone-pool-lock')).toEqual(inboxSnapshotBefore);
+
+      const contFail = await reqJson(`${srv1.baseUrl}/api/runtime/continue`, 'POST', {
+        clientId: 'phone-pool-lock',
+      });
+      expect(contFail.status).toBe(503);
+      expect(contFail.body.ok).toBe(false);
+      const getAfterContFail = await reqJson(`${srv1.baseUrl}/api/continue-pool?targetClientId=phone-pool-lock`, 'GET');
+      expect(getAfterContFail.body.continuePool).toMatchObject({ cursor: 0, continuedCount: 0 });
+
+      // 解锁后重试续播与删除均成功，且重启不再复活
+      lockDb.unlock();
+      const contRetry = await reqJson(`${srv1.baseUrl}/api/runtime/continue`, 'POST', {
+        clientId: 'phone-pool-lock',
+      });
+      expect(contRetry.status).toBe(200);
+      expect(contRetry.body.continued).toBe(true);
+      expect(contRetry.body.tracks.map(t => t.title)).toEqual(['锁池A']);
+
+      const delRetry = await reqJson(`${srv1.baseUrl}/api/continue-pool?targetClientId=phone-pool-lock`, 'DELETE');
+      expect(delRetry.status).toBe(200);
+      expect(delRetry.body).toEqual({ ok: true, targetClientId: 'phone-pool-lock', continuePool: null });
+      await srv1.stop();
+
+      const srv2 = await startSqliteServer(tmpDir, dbPath);
+      const getAfterRestart = await reqJson(`${srv2.baseUrl}/api/continue-pool?targetClientId=phone-pool-lock`, 'GET');
+      expect(getAfterRestart.status).toBe(200);
+      expect(getAfterRestart.body.continuePool).toBeNull();
+      await srv2.stop();
+    } finally {
+      lockDb.close();
+      warnSpy.mockRestore();
+    }
+  });
+
+  it('P1-2：非循环专属池取 A 后重启接 B、耗尽及扫描耗尽后重启仍耗尽，且全局池零污染', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'claudio-cursor-seq-'));
+    tmpDirs.push(tmpDir);
+    const dbPath = path.join(tmpDir, 'state.db');
+
+    // 场景 A：顺序非循环，仅传 clientId 跨重启推进游标
+    const srv1 = await startSqliteServer(tmpDir, dbPath);
+    const globalPut = await reqJson(`${srv1.baseUrl}/api/continue-pool`, 'PUT', {
+      name: '桌面全局池',
+      tracks: [{ title: '全局1' }, { title: '全局2' }],
+    });
+    expect(globalPut.status).toBe(200);
+
+    const seqPut = await reqJson(`${srv1.baseUrl}/api/continue-pool`, 'PUT', {
+      targetClientId: 'phone-cursor-seq',
+      name: '顺序非循环专属池',
+      loop: false,
+      shuffle: false,
+      batchSize: 1,
+      tracks: [{ title: 'A' }, { title: 'B' }],
+    });
+    expect(seqPut.status).toBe(200);
+
+    const pull1 = await reqJson(`${srv1.baseUrl}/api/runtime/continue`, 'POST', {
+      clientId: 'phone-cursor-seq',
+    });
+    expect(pull1.status).toBe(200);
+    expect(pull1.body.continued).toBe(true);
+    expect(pull1.body.tracks.map(t => t.title)).toEqual(['A']);
+    expect(pull1.body.continuePool).toMatchObject({
+      cursor: 1,
+      remaining: 1,
+      continuedCount: 1,
+      active: true,
+      lastContinuedAt: expect.any(String),
+    });
+    const firstContinuedAt = pull1.body.continuePool.lastContinuedAt;
+    expect(srv1.runtime.continuePool).toMatchObject({ cursor: 0, continuedCount: 0 });
+    await srv1.stop();
+
+    // 重启 1：继续取到 B，再拉取即 pool_exhausted
+    const srv2 = await startSqliteServer(tmpDir, dbPath);
+    expect(srv2.runtime.continuePool).toMatchObject({ cursor: 0, continuedCount: 0 });
+    const get2 = await reqJson(`${srv2.baseUrl}/api/continue-pool?targetClientId=phone-cursor-seq`, 'GET');
+    expect(get2.body.continuePool).toMatchObject({
+      cursor: 1,
+      remaining: 1,
+      continuedCount: 1,
+      active: true,
+      lastContinuedAt: firstContinuedAt,
+    });
+
+    const pull2 = await reqJson(`${srv2.baseUrl}/api/runtime/continue`, 'POST', {
+      clientId: 'phone-cursor-seq',
+    });
+    expect(pull2.status).toBe(200);
+    expect(pull2.body.continued).toBe(true);
+    expect(pull2.body.tracks.map(t => t.title)).toEqual(['B']);
+    expect(pull2.body.continuePool).toMatchObject({
+      cursor: 2,
+      remaining: 0,
+      continuedCount: 2,
+      active: false,
+      lastContinuedAt: expect.any(String),
+    });
+    const secondContinuedAt = pull2.body.continuePool.lastContinuedAt;
+
+    const pull3 = await reqJson(`${srv2.baseUrl}/api/runtime/continue`, 'POST', {
+      clientId: 'phone-cursor-seq',
+    });
+    expect(pull3.status).toBe(200);
+    expect(pull3.body).toMatchObject({ continued: false, tracks: [], reason: 'pool_exhausted' });
+    expect(srv2.runtime.continuePool).toMatchObject({ cursor: 0, continuedCount: 0 });
+    await srv2.stop();
+
+    // 重启 2：耗尽后重启仍返回 pool_exhausted，绝不回到第一首 A
+    const srv3 = await startSqliteServer(tmpDir, dbPath);
+    const pullAfterRestart = await reqJson(`${srv3.baseUrl}/api/runtime/continue`, 'POST', {
+      clientId: 'phone-cursor-seq',
+    });
+    expect(pullAfterRestart.status).toBe(200);
+    expect(pullAfterRestart.body).toMatchObject({
+      continued: false,
+      tracks: [],
+      reason: 'pool_exhausted',
+      continuePool: {
+        cursor: 2,
+        remaining: 0,
+        continuedCount: 2,
+        active: false,
+        lastContinuedAt: secondContinuedAt,
+      },
+    });
+    expect(srv3.runtime.continuePool).toMatchObject({ cursor: 0, continuedCount: 0 });
+
+    // 场景 B：扫描后直接耗尽（picked=0, cursor=total）也持久化，重启后不回退
+    await reqJson(`${srv3.baseUrl}/api/continue-pool`, 'PUT', {
+      targetClientId: 'phone-scan-exhaust',
+      loop: false,
+      shuffle: false,
+      batchSize: 1,
+      tracks: [{ title: 'A' }, { title: 'B' }],
+    });
+    const scanExhaust = await reqJson(`${srv3.baseUrl}/api/runtime/continue`, 'POST', {
+      clientId: 'phone-scan-exhaust',
+      excludeIds: ['hash-A', 'hash-B'],
+    });
+    expect(scanExhaust.status).toBe(200);
+    expect(scanExhaust.body).toMatchObject({
+      continued: false,
+      tracks: [],
+      reason: 'pool_exhausted',
+      continuePool: { cursor: 2, remaining: 0, continuedCount: 0, active: false },
+    });
+    await srv3.stop();
+
+    const srv4 = await startSqliteServer(tmpDir, dbPath);
+    const afterScanRestart = await reqJson(`${srv4.baseUrl}/api/runtime/continue`, 'POST', {
+      clientId: 'phone-scan-exhaust',
+    });
+    expect(afterScanRestart.status).toBe(200);
+    expect(afterScanRestart.body).toMatchObject({
+      continued: false,
+      tracks: [],
+      reason: 'pool_exhausted',
+      continuePool: { cursor: 2, remaining: 0, continuedCount: 0, active: false },
+    });
+    await srv4.stop();
+  });
+
+  it('P1-2：随机专属池洗牌顺序与循环绕回新顺序跨重启严格保持', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'claudio-shuffle-persist-'));
+    tmpDirs.push(tmpDir);
+    const dbPath = path.join(tmpDir, 'state.db');
+
+    // 实例 1：使用固定 random = () => 0 打乱顺序
+    const srv1 = await startSqliteServer(tmpDir, dbPath, { random: () => 0 });
+    await reqJson(`${srv1.baseUrl}/api/continue-pool`, 'PUT', {
+      targetClientId: 'phone-shuffle-persist',
+      loop: false,
+      shuffle: true,
+      batchSize: 1,
+      tracks: [{ title: 'S1' }, { title: 'S2' }, { title: 'S3' }, { title: 'S4' }],
+    });
+    const initView = await reqJson(`${srv1.baseUrl}/api/continue-pool?targetClientId=phone-shuffle-persist`, 'GET');
+    const expectedOrder = initView.body.continuePool.tracks.map(t => t.title);
+    expect(expectedOrder).not.toEqual(['S1', 'S2', 'S3', 'S4']);
+
+    const p1 = await reqJson(`${srv1.baseUrl}/api/runtime/continue`, 'POST', { clientId: 'phone-shuffle-persist' });
+    expect(p1.body.tracks.map(t => t.title)).toEqual([expectedOrder[0]]);
+
+    // 循环随机池：取满 3 首触发绕回洗牌形成第 2 轮顺序
+    await reqJson(`${srv1.baseUrl}/api/continue-pool`, 'PUT', {
+      targetClientId: 'phone-shuffle-loop',
+      loop: true,
+      shuffle: true,
+      batchSize: 1,
+      tracks: [{ title: 'R1' }, { title: 'R2' }, { title: 'R3' }],
+    });
+    for (let i = 0; i < 3; i += 1) {
+      const r = await reqJson(`${srv1.baseUrl}/api/runtime/continue`, 'POST', { clientId: 'phone-shuffle-loop' });
+      expect(r.body.continued).toBe(true);
+    }
+    const round2View = await reqJson(`${srv1.baseUrl}/api/continue-pool?targetClientId=phone-shuffle-loop`, 'GET');
+    const round2Order = round2View.body.continuePool.tracks.map(t => t.title);
+    expect(round2View.body.continuePool.cursor).toBe(0);
+    await srv1.stop();
+
+    // 重启后换用不同的 random 函数：已落盘的顺序绝不能被重新洗牌覆盖
+    const srv2 = await startSqliteServer(tmpDir, dbPath, { random: () => 0.5 });
+    const p2 = await reqJson(`${srv2.baseUrl}/api/runtime/continue`, 'POST', { clientId: 'phone-shuffle-persist' });
+    expect(p2.body.tracks.map(t => t.title)).toEqual([expectedOrder[1]]);
+
+    const l1 = await reqJson(`${srv2.baseUrl}/api/runtime/continue`, 'POST', { clientId: 'phone-shuffle-loop' });
+    const l2 = await reqJson(`${srv2.baseUrl}/api/runtime/continue`, 'POST', { clientId: 'phone-shuffle-loop' });
+    expect([l1.body.tracks[0].title, l2.body.tracks[0].title]).toEqual([round2Order[0], round2Order[1]]);
+    await srv2.stop();
+
+    const srv3 = await startSqliteServer(tmpDir, dbPath, { random: () => 0.9 });
+    const p3 = await reqJson(`${srv3.baseUrl}/api/runtime/continue`, 'POST', { clientId: 'phone-shuffle-persist' });
+    const p4 = await reqJson(`${srv3.baseUrl}/api/runtime/continue`, 'POST', { clientId: 'phone-shuffle-persist' });
+    expect(p3.body.tracks.map(t => t.title)).toEqual([expectedOrder[2]]);
+    expect(p4.body.tracks.map(t => t.title)).toEqual([expectedOrder[3]]);
+    await srv3.stop();
+
+    const srv4 = await startSqliteServer(tmpDir, dbPath);
+    const p5 = await reqJson(`${srv4.baseUrl}/api/runtime/continue`, 'POST', { clientId: 'phone-shuffle-persist' });
+    expect(p5.body).toMatchObject({ continued: false, tracks: [], reason: 'pool_exhausted' });
+    await srv4.stop();
+  });
+
+  it('P2：离线专属池变更通知写 client_inbox 失败时事务回滚专属池；补发前按当前权威池校正元数据', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'claudio-r2-p2-'));
+    tmpDirs.push(tmpDir);
+    const dbPath = path.join(tmpDir, 'state.db');
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    try {
+      const srv1 = await startSqliteServer(tmpDir, dbPath);
+      const putOne = await reqJson(`${srv1.baseUrl}/api/continue-pool`, 'PUT', {
+        targetClientId: 'phone-p2-tx',
+        name: 'one',
+        tracks: [{ title: '旧曲一' }],
+      });
+      expect(putOne.status).toBe(200);
+      expect(putOne.body).toMatchObject({ ok: true, queued: true, pending: 1 });
+
+      // 仅对 client_inbox 注入写失败（client_continue_pools 仍可写）
+      srv1.db.raw.exec(`
+        CREATE TRIGGER fail_inbox_insert BEFORE INSERT ON client_inbox
+        BEGIN
+          SELECT RAISE(ABORT, 'simulated inbox write failure');
+        END;
+        CREATE TRIGGER fail_inbox_update BEFORE UPDATE ON client_inbox
+        BEGIN
+          SELECT RAISE(ABORT, 'simulated inbox write failure');
+        END;
+      `);
+
+      const putTwoFail = await reqJson(`${srv1.baseUrl}/api/continue-pool`, 'PUT', {
+        targetClientId: 'phone-p2-tx',
+        name: 'two',
+        tracks: [{ title: '新曲二' }],
+      });
+      expect(putTwoFail.status).toBe(500);
+      expect(putTwoFail.body.ok).toBe(false);
+
+      const getAfterPutFail = await reqJson(`${srv1.baseUrl}/api/continue-pool?targetClientId=phone-p2-tx`, 'GET');
+      expect(getAfterPutFail.body.continuePool).toMatchObject({ name: 'one', size: 1 });
+      expect(getAfterPutFail.body.continuePool.tracks.map(t => t.title)).toEqual(['旧曲一']);
+
+      const delFail = await reqJson(`${srv1.baseUrl}/api/continue-pool?targetClientId=phone-p2-tx`, 'DELETE');
+      expect(delFail.status).toBe(500);
+      expect(delFail.body.ok).toBe(false);
+
+      const getAfterDelFail = await reqJson(`${srv1.baseUrl}/api/continue-pool?targetClientId=phone-p2-tx`, 'GET');
+      expect(getAfterDelFail.body.continuePool).toMatchObject({ name: 'one', size: 1 });
+
+      // 移除故障触发器后重试均成功
+      srv1.db.raw.exec('DROP TRIGGER fail_inbox_insert; DROP TRIGGER fail_inbox_update;');
+      const putTwoOk = await reqJson(`${srv1.baseUrl}/api/continue-pool`, 'PUT', {
+        targetClientId: 'phone-p2-tx',
+        name: 'two',
+        tracks: [{ title: '新曲二' }],
+      });
+      expect(putTwoOk.status).toBe(200);
+      const delOk = await reqJson(`${srv1.baseUrl}/api/continue-pool?targetClientId=phone-p2-tx`, 'DELETE');
+      expect(delOk.status).toBe(200);
+      await srv1.stop();
+
+      // 纵深防御：若 client_inbox 中存在陈旧 continue-pool，重连补发前按当前权威池校正为 null / live-two
+      const futureExp = Date.now() + 600_000;
+      const rawDb = openSqliteTestDb(dbPath);
+      rawDb.raw.prepare(`
+        INSERT INTO client_inbox (client_id, items_json, updated_at, expires_at)
+        VALUES (?, ?, ?, ?)
+        ON CONFLICT(client_id) DO UPDATE SET
+          items_json = excluded.items_json,
+          updated_at = excluded.updated_at,
+          expires_at = excluded.expires_at
+      `).run(
+        'phone-stale-empty',
+        JSON.stringify([{
+          event: { type: 'continue-pool', targetClientId: 'phone-stale-empty', continuePool: { name: 'stale-one', size: 1 } },
+          queuedAt: Date.now(),
+          expiresAt: futureExp,
+        }]),
+        Date.now(),
+        futureExp,
+      );
+      rawDb.close();
+
+      const srv2 = await startSqliteServer(tmpDir, dbPath);
+      const phoneEmpty = await connectWs(srv2.wsUrl);
+      activeCleanups.push(() => phoneEmpty.close());
+      await phoneEmpty.waitFor(m => m.type === 'hello');
+      phoneEmpty.send({ type: 'identify', clientId: 'phone-stale-empty', kind: 'pwa', standalone: true });
+      const correctedEmpty = await phoneEmpty.waitFor(m => m.type === 'continue-pool');
+      expect(correctedEmpty.continuePool).toBeNull();
+      await phoneEmpty.close();
+
+      await reqJson(`${srv2.baseUrl}/api/continue-pool`, 'PUT', {
+        targetClientId: 'phone-stale-live',
+        name: 'live-two',
+        tracks: [{ title: '权威曲' }],
+      });
+      // 手动将信箱里的通知篡改回 stale-one 模拟旧通知残留
+      srv2.db.raw.prepare('UPDATE client_inbox SET items_json = ? WHERE client_id = ?').run(
+        JSON.stringify([{
+          event: { type: 'continue-pool', targetClientId: 'phone-stale-live', continuePool: { name: 'stale-one', size: 1 } },
+          queuedAt: Date.now(),
+          expiresAt: futureExp,
+        }]),
+        'phone-stale-live',
+      );
+      await srv2.stop();
+
+      const srv3 = await startSqliteServer(tmpDir, dbPath);
+      const phoneLive = await connectWs(srv3.wsUrl);
+      activeCleanups.push(() => phoneLive.close());
+      await phoneLive.waitFor(m => m.type === 'hello');
+      phoneLive.send({ type: 'identify', clientId: 'phone-stale-live', kind: 'pwa', standalone: true });
+      const correctedLive = await phoneLive.waitFor(m => m.type === 'continue-pool');
+      expect(correctedLive.continuePool).toMatchObject({ name: 'live-two', size: 1 });
+      await phoneLive.close();
+      await srv3.stop();
+    } finally {
+      warnSpy.mockRestore();
+    }
   });
 });
 

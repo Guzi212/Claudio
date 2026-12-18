@@ -1,6 +1,8 @@
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
+import { ensureClientInboxTable } from './client-inbox.js';
+import { ensureClientContinuePoolsTable } from './continue-pool.js';
 
 // node:sqlite (Node 22.5+) — 内置，零编译。
 // 用 createRequire 引入，绕过 Vite/Vitest 的静态 SSR 解析（它的 Node 内建列表还没收录 sqlite）。
@@ -231,6 +233,10 @@ export function ensureAuthSessionsTable(database) {
 }
 
 ensureAuthSessionsTable(db);
+ensureClientInboxTable(db);
+ensureClientContinuePoolsTable(db);
+
+export { ensureClientInboxTable, ensureClientContinuePoolsTable };
 
 const stmts = {
   insertMessage: db.prepare(`INSERT INTO messages (role, content, ts) VALUES (?, ?, ?)`),
