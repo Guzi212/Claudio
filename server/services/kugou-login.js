@@ -286,8 +286,8 @@ export async function ensureLogin({ db = dbApi, httpGet = httpGetFull, isAlive =
       clearTransientRenewFailure('kugou', { db });
       console.log('[kugou-login] OK · 用 .env 里的 KUGOU_COOKIE');
       const { cookie: envFull } = await ensureDfid(envCookie, { httpGet, db });
-      await maybeRenew(envFull || envCookie, { httpGet, db, now });
-      return { ok: true, source: 'env' };
+      const renewed = await maybeRenew(envFull || envCookie, { httpGet, db, now });
+      return { ok: true, source: 'env', ...(renewed?.transient ? { transient: true } : {}) };
     }
     if (envState === 'unreachable') {
       console.warn('[kugou-login] 上游服务暂不可达，跳过本次启动登录检查与续期');
@@ -304,8 +304,8 @@ export async function ensureLogin({ db = dbApi, httpGet = httpGetFull, isAlive =
       console.log('[kugou-login] OK · 用 state.db 里上次保存的 cookie');
       // 先用带 dfid 的完整身份去续期，避免续期请求本身又被当成新设备
       const { cookie: savedFull } = await ensureDfid(savedCookie, { httpGet, db });
-      await maybeRenew(savedFull || savedCookie, { httpGet, db, now });
-      return { ok: true, source: 'db' };
+      const renewed = await maybeRenew(savedFull || savedCookie, { httpGet, db, now });
+      return { ok: true, source: 'db', ...(renewed?.transient ? { transient: true } : {}) };
     }
     if (savedState === 'unreachable') {
       console.warn('[kugou-login] 上游服务暂不可达，跳过本次启动登录检查与续期');
@@ -340,7 +340,7 @@ export async function ensureLogin({ db = dbApi, httpGet = httpGetFull, isAlive =
   const password = process.env.KUGOU_PASSWORD;
   if (username && password) {
     const fresh = await loginByPassword(username, password);
-    if (fresh && await isAlive(fresh)) {
+    if (fresh && (await resolveProbeState(fresh, { isAlive, httpGet })) === 'alive') {
       await adoptFreshCookie(fresh, { httpGet, db, now });
       console.log('[kugou-login] OK · 用用户名密码登录成功，完整 cookie 已保存到 state.db');
       return { ok: true, source: 'fresh' };

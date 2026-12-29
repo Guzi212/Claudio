@@ -724,6 +724,8 @@ export async function start() {
   const login = await ensureLogin();
   if (!login.ok && login.transient) {
     console.warn('[claudio] 警告：KuGou 上游服务暂不可达，已跳过本次续期报错并安排短延迟重试。');
+  } else if (login.ok && login.transient) {
+    console.warn('[claudio] 提示：KuGou 当前凭证有效，但到期续期遇上游暂不可达，已安排短延迟重试。');
   } else if (!login.ok) {
     console.warn('[claudio] 警告：KuGou 登录未通过，搜索 / 播放可能受限。可继续启动以便先测试 Chat。');
   }
@@ -733,7 +735,9 @@ export async function start() {
       .then(async res => {
         if (shuttingDown) return;
         if (res?.transient) {
-          console.warn('[netease] 上游服务暂不可达，跳过预热并安排短延迟重试');
+          console.warn(res.ok
+            ? '[netease] 当前凭证有效，但到期续期遇上游暂不可达，已安排短延迟重试'
+            : '[netease] 上游服务暂不可达，跳过预热并安排短延迟重试');
           startNeteaseAutoRefresh({ initialRetry: true });
           return;
         }

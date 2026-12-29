@@ -353,8 +353,8 @@ export async function ensureLogin({
     if (savedState === 'alive') {
       clearTransientRenewFailure('netease', { db });
       console.log('[netease-login] OK · 已加载 state.db 登录凭证');
-      await maybeRenew(savedCookie, { httpGet, db, now });
-      return { ok: true, source: 'db' };
+      const renewed = await maybeRenew(savedCookie, { httpGet, db, now });
+      return { ok: true, source: 'db', ...(renewed?.transient ? { transient: true } : {}) };
     }
     if (savedState === 'unreachable') {
       console.warn('[netease-login] 上游服务暂不可达，跳过本次启动登录检查与续期');
@@ -389,8 +389,8 @@ export async function ensureLogin({
     if (envState === 'alive') {
       clearTransientRenewFailure('netease', { db });
       console.log('[netease-login] OK · 使用环境变量 NETEASE_COOKIE');
-      await maybeRenew(envCookie, { httpGet, db, now });
-      return { ok: true, source: 'env' };
+      const renewed = await maybeRenew(envCookie, { httpGet, db, now });
+      return { ok: true, source: 'env', ...(renewed?.transient ? { transient: true } : {}) };
     }
     if (envState === 'unreachable') {
       console.warn('[netease-login] 上游服务暂不可达，跳过环境变量登录态校验');

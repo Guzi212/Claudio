@@ -267,7 +267,7 @@ export class NeteaseProvider extends MusicProvider {
         account: null,
         ...emptyAge,
         ...renewStatus,
-        detail: (err?.code === 'ECONNREFUSED' || /ECONNREFUSED/i.test(errMsg))
+        detail: (transient && (err?.code === 'ECONNREFUSED' || /\bECONNREFUSED\b/i.test(errMsg)))
           ? 'netease api not running'
           : errMsg,
       };

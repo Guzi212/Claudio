@@ -15,7 +15,24 @@ const TRANSIENT_ERROR_CODES = new Set([
   'ERR_SOCKET_CLOSED',
 ]);
 
-const TRANSIENT_ERROR_RE = /\b(?:ECONNREFUSED|ECONNRESET|ETIMEDOUT|ECONNABORTED|ENOTFOUND|EHOSTUNREACH|EPIPE)\b|socket hang up|api not running|服务未启动|无法连接/i;
+const LEGACY_DIRECT_TRANSIENT_SEGMENT_RES = [
+  /^(?:ECONNREFUSED|ECONNRESET|ETIMEDOUT|ECONNABORTED|ENOTFOUND|EHOSTUNREACH|EPIPE|UND_ERR_CONNECT_TIMEOUT|UND_ERR_SOCKET|ERR_SOCKET_CLOSED)$/i,
+  /^(?:connect|read|write|getaddrinfo|shutdown)\s+(?:ECONNREFUSED|ECONNRESET|ETIMEDOUT|ECONNABORTED|ENOTFOUND|EHOSTUNREACH|EPIPE)(?:\s+[^\s;]+(?:\s+-\s+Local\s+\([^)]+\))?)?$/i,
+  /^socket hang up$/i,
+  /^timeout of \d+ms exceeded$/i,
+  /^connect timeout(?: error)?$/i,
+  /^(?:kugou|netease|qq)\s+api not running$/i,
+  /^(?:酷狗|网易云|QQ\s*音乐)\s*API\s*服务未启动（[^）]+无法连接）$/i,
+];
+
+export function isDirectTransientErrorMessage(message) {
+  if (typeof message !== 'string') return false;
+  const trimmed = message.trim();
+  if (!trimmed) return false;
+  const segments = trimmed.split(';').map(s => s.trim()).filter(Boolean);
+  if (segments.length === 0) return false;
+  return segments.every(seg => LEGACY_DIRECT_TRANSIENT_SEGMENT_RES.some(re => re.test(seg)));
+}
 
 export function extractErrorMessage(err) {
   if (err == null) return '';
@@ -31,7 +48,7 @@ export function extractErrorMessage(err) {
 
 export function isTransientUpstreamError(errOrMessage, depth = 0) {
   if (errOrMessage == null) return false;
-  if (typeof errOrMessage === 'string') return TRANSIENT_ERROR_RE.test(errOrMessage);
+  if (typeof errOrMessage === 'string') return isDirectTransientErrorMessage(errOrMessage);
   if (typeof errOrMessage === 'object') {
     if (errOrMessage.response?.status != null) return false;
     if (depth > 4) return false;
@@ -44,12 +61,12 @@ export function isTransientUpstreamError(errOrMessage, depth = 0) {
     if (Array.isArray(errOrMessage.errors) && errOrMessage.errors.some(item => isTransientUpstreamError(item, depth + 1))) {
       return true;
     }
-    if (typeof errOrMessage.message === 'string' && TRANSIENT_ERROR_RE.test(errOrMessage.message)) {
+    if (typeof errOrMessage.message === 'string' && isDirectTransientErrorMessage(errOrMessage.message)) {
       return true;
     }
     return false;
   }
-  return TRANSIENT_ERROR_RE.test(String(errOrMessage));
+  return isDirectTransientErrorMessage(String(errOrMessage));
 }
 
 export function renewErrorKeys(prefix) {
@@ -57,6 +74,7 @@ export function renewErrorKeys(prefix) {
   return {
     errorKey: `${cleanPrefix}_last_renew_error`,
     failedAtKey: `${cleanPrefix}_last_renew_failed_at`,
+    sourceKey: `${cleanPrefix}_last_renew_error_source`,
   };
 }
 
@@ -72,30 +90,35 @@ export function sanitizeRenewError(reason) {
   return chars.length <= 200 ? cleaned : chars.slice(0, 200).join('');
 }
 
-export function recordRenewFailure(prefix, reason, { db = dbApi, now = Date.now() } = {}) {
+export function recordRenewFailure(prefix, reason, { db = dbApi, now = Date.now(), source = 'confirmed' } = {}) {
   if (!db?.setPref) return;
-  const { errorKey, failedAtKey } = renewErrorKeys(prefix);
+  const { errorKey, failedAtKey, sourceKey } = renewErrorKeys(prefix);
   const text = sanitizeRenewError(reason) || 'renew failed';
   const ts = Number(now);
   const failedAt = Number.isFinite(ts) && ts > 0 ? ts : Date.now();
+  const normalizedSource = String(source || 'confirmed').trim() || 'confirmed';
   db.setPref(errorKey, text);
   db.setPref(failedAtKey, String(failedAt));
+  db.setPref(sourceKey, normalizedSource);
 }
 
 export function clearRenewFailure(prefix, { db = dbApi } = {}) {
-  const { errorKey, failedAtKey } = renewErrorKeys(prefix);
+  const { errorKey, failedAtKey, sourceKey } = renewErrorKeys(prefix);
   const hasError = Boolean(db?.getPref?.(errorKey));
   const hasFailedAt = Boolean(db?.getPref?.(failedAtKey));
-  if (!hasError && !hasFailedAt) return;
+  const hasSource = Boolean(db?.getPref?.(sourceKey));
+  if (!hasError && !hasFailedAt && !hasSource) return;
 
   if (typeof db?.delPref === 'function') {
     if (hasError) db.delPref(errorKey);
     if (hasFailedAt) db.delPref(failedAtKey);
+    if (hasSource) db.delPref(sourceKey);
     return;
   }
   if (typeof db?.setPref === 'function') {
     if (hasError) db.setPref(errorKey, '');
     if (hasFailedAt) db.setPref(failedAtKey, '');
+    if (hasSource) db.setPref(sourceKey, '');
   }
 }
 
@@ -115,7 +138,11 @@ export function readRenewFailure(prefix, { db = dbApi } = {}) {
 
 export function clearTransientRenewFailure(prefix, { db = dbApi } = {}) {
   const { lastRenewError } = readRenewFailure(prefix, { db });
-  if (!lastRenewError || !isTransientUpstreamError(lastRenewError)) return false;
+  if (!lastRenewError) return false;
+  const { sourceKey } = renewErrorKeys(prefix);
+  const source = String(db?.getPref?.(sourceKey) || '').trim().toLowerCase();
+  if (source && source !== 'transient') return false;
+  if (!isDirectTransientErrorMessage(lastRenewError)) return false;
   clearRenewFailure(prefix, { db });
   return true;
 }
@@ -124,6 +151,7 @@ export default {
   renewErrorKeys,
   sanitizeRenewError,
   extractErrorMessage,
+  isDirectTransientErrorMessage,
   isTransientUpstreamError,
   recordRenewFailure,
   clearRenewFailure,

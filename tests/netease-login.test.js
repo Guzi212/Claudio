@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import http from 'node:http';
 import {
   COOKIE_PREF,
   REFRESHED_AT_PREF,
@@ -362,5 +363,191 @@ describe('netease 低频续期与无凭证降级', () => {
     await new Promise(resolve => setTimeout(resolve, 140));
     stopAutoRefresh();
     expect(downCalls).toBe(2);
+  });
+
+  it('真实 HTTP：探活成功但到期续期断连时透传 transient，驱动 startAutoRefresh 最多重试 2 次并在恢复时续期成功', async () => {
+    const startServer = handler => new Promise(resolve => {
+      const server = http.createServer(handler);
+      server.listen(0, '127.0.0.1', () => {
+        const { port } = server.address();
+        resolve({ server, baseUrl: `http://127.0.0.1:${port}` });
+      });
+    });
+    const closeServer = server => new Promise(resolve => {
+      server.closeAllConnections?.();
+      server.close(() => resolve());
+    });
+    const now = 1_760_000_000_000;
+    const alivePayload = JSON.stringify({
+      data: { profile: { userId: 1, nickname: 'N' }, account: { anonimousUser: false } },
+    });
+
+    // 1) 首次重试成功
+    let statusCalls1 = 0;
+    let refreshCalls1 = 0;
+    const srv1 = await startServer((req, res) => {
+      const u = new URL(req.url, 'http://127.0.0.1');
+      if (u.pathname === '/login/status') {
+        statusCalls1 += 1;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(alivePayload);
+        return;
+      }
+      if (u.pathname === '/login/refresh') {
+        refreshCalls1 += 1;
+        if (refreshCalls1 === 1) {
+          req.socket.destroy();
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ code: 200, cookie: 'MUSIC_U=RETRY_OK_U' }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    try {
+      process.env.NETEASE_API_BASE = srv1.baseUrl;
+      const db = fakeDb({
+        [COOKIE_PREF]: 'MUSIC_U=OLD_U;__csrf=C1',
+        [REFRESHED_AT_PREF]: String(now - 25 * HOUR),
+      });
+      const first = await ensureLogin({ db, now });
+      expect(first).toEqual({ ok: true, source: 'db', transient: true });
+      expect(db._store.get('netease_last_renew_error')).toBeUndefined();
+
+      startAutoRefresh({ initialRetry: Boolean(first.transient), retryDelayMs: 20, db, now });
+      await new Promise(resolve => setTimeout(resolve, 140));
+      stopAutoRefresh();
+      expect(statusCalls1).toBe(2);
+      expect(refreshCalls1).toBe(2);
+      expect(db._store.get(COOKIE_PREF)).toContain('MUSIC_U=RETRY_OK_U');
+      expect(db._store.get(REFRESHED_AT_PREF)).toBe(String(now));
+      expect(db._store.get('netease_last_renew_error')).toBeUndefined();
+    } finally {
+      await closeServer(srv1.server);
+    }
+
+    // 2) 连续断连上限：1 次启动 + 2 次短重试 = 3 次探活、3 次续期
+    let statusCalls2 = 0;
+    let refreshCalls2 = 0;
+    const srv2 = await startServer((req, res) => {
+      const u = new URL(req.url, 'http://127.0.0.1');
+      if (u.pathname === '/login/status') {
+        statusCalls2 += 1;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(alivePayload);
+        return;
+      }
+      if (u.pathname === '/login/refresh') {
+        refreshCalls2 += 1;
+        req.socket.destroy();
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    try {
+      process.env.NETEASE_API_BASE = srv2.baseUrl;
+      const db = fakeDb({
+        [COOKIE_PREF]: 'MUSIC_U=OLD_U;__csrf=C1',
+        [REFRESHED_AT_PREF]: String(now - 25 * HOUR),
+      });
+      const first = await ensureLogin({ db, now });
+      expect(first).toEqual({ ok: true, source: 'db', transient: true });
+
+      startAutoRefresh({ initialRetry: Boolean(first.transient), retryDelayMs: 20, db, now });
+      await new Promise(resolve => setTimeout(resolve, 180));
+      stopAutoRefresh();
+      expect(statusCalls2).toBe(3);
+      expect(refreshCalls2).toBe(3);
+      expect(db._store.get('netease_last_renew_error')).toBeUndefined();
+    } finally {
+      await closeServer(srv2.server);
+    }
+
+    // 3) 未到期不刷新且不触发短重试
+    let statusCalls3 = 0;
+    let refreshCalls3 = 0;
+    const srv3 = await startServer((req, res) => {
+      const u = new URL(req.url, 'http://127.0.0.1');
+      if (u.pathname === '/login/status') {
+        statusCalls3 += 1;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(alivePayload);
+        return;
+      }
+      if (u.pathname === '/login/refresh') {
+        refreshCalls3 += 1;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ code: 200, cookie: 'MUSIC_U=SHOULD_NOT' }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    try {
+      process.env.NETEASE_API_BASE = srv3.baseUrl;
+      const db = fakeDb({
+        [COOKIE_PREF]: 'MUSIC_U=OLD_U;__csrf=C1',
+        [REFRESHED_AT_PREF]: String(now - 1 * HOUR),
+      });
+      const first = await ensureLogin({ db, now });
+      expect(first).toEqual({ ok: true, source: 'db' });
+      expect(first.transient).toBeUndefined();
+
+      startAutoRefresh({ initialRetry: Boolean(first.transient), retryDelayMs: 20, db, now });
+      await new Promise(resolve => setTimeout(resolve, 120));
+      stopAutoRefresh();
+      expect(statusCalls3).toBe(1);
+      expect(refreshCalls3).toBe(0);
+    } finally {
+      await closeServer(srv3.server);
+    }
+  });
+
+  it('env 分支探活成功但到期续期遇 ECONNRESET 时透传 transient:true', async () => {
+    const now = 1_760_000_000_000;
+    process.env.NETEASE_COOKIE = 'MUSIC_U=ENV_OLD;__csrf=C1';
+    const db = fakeDb({
+      [REFRESHED_AT_PREF]: String(now - 25 * HOUR),
+    });
+    const httpGet = fakeGet({
+      '/login/status': () => ({ data: { data: { profile: { userId: 1, nickname: 'N' }, account: { anonimousUser: false } } } }),
+      '/login/refresh': () => {
+        throw Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' });
+      },
+    });
+
+    const out = await ensureLogin({ db, httpGet, now });
+    expect(out).toEqual({ ok: true, source: 'env', transient: true });
+    expect(db._store.get('netease_last_renew_error')).toBeUndefined();
+  });
+
+  it('已确认的 HTTP 502 代理错误含 ECONNREFUSED 关键词时保留，不被后续探活误删', async () => {
+    const now = 1_760_000_000_000;
+    const db = fakeDb({
+      [COOKIE_PREF]: 'MUSIC_U=OLD_U;__csrf=C1',
+      [REFRESHED_AT_PREF]: String(now - 25 * HOUR),
+    });
+    const failGet = fakeGet({
+      '/login/status': () => ({ data: { data: { profile: { userId: 1, nickname: 'N' }, account: { anonimousUser: false } } } }),
+      '/login/refresh': () => {
+        throw Object.assign(new Error('502 proxy: connect ECONNREFUSED'), { response: { status: 502 } });
+      },
+    });
+
+    const failRes = await ensureLogin({ db, httpGet: failGet, now });
+    expect(failRes).toEqual({ ok: true, source: 'db' });
+    expect(db._store.get('netease_last_renew_error')).toBe('502 proxy: connect ECONNREFUSED');
+    expect(db._store.get('netease_last_renew_failed_at')).toBe(String(now));
+
+    db._store.set(REFRESHED_AT_PREF, String(now - 1 * HOUR));
+    const okGet = fakeGet({
+      '/login/status': () => ({ data: { data: { profile: { userId: 1, nickname: 'N' }, account: { anonimousUser: false } } } }),
+    });
+    await ensureLogin({ db, httpGet: okGet, now });
+    expect(db._store.get('netease_last_renew_error')).toBe('502 proxy: connect ECONNREFUSED');
+    expect(db._store.get('netease_last_renew_failed_at')).toBe(String(now));
   });
 });

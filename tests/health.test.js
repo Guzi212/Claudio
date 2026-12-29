@@ -443,4 +443,66 @@ describe('mountHealthRoute', () => {
       delete process.env.QQ_API_BASE;
     }
   });
+
+  it('健康检查保留代理/业务续期失败（即使含 ECONNREFUSED），仍清理无标记双地址直连断连，且不把 502 代理错误标为 api not running', async () => {
+    const now = Date.now();
+    process.env.NETEASE_API_BASE = 'http://127.0.0.1:33401';
+    process.env.QQ_API_BASE = 'http://127.0.0.1:33402';
+
+    try {
+      // 1) 三源在线且已登录：酷狗是旧双地址直连报错（应清）；QQ 是无标记 502 代理报错（应保留）；网易云是带 confirmed 标记报错（应保留）
+      prefMem.set('kugou_cookie', 'token=KG_TOK_HIDE;userid=10086');
+      prefMem.set('kugou_last_renew_error', 'connect ECONNREFUSED 127.0.0.1:33400; connect ECONNREFUSED ::1:33400');
+      prefMem.set('kugou_last_renew_failed_at', String(now - 60_000));
+
+      prefMem.set('netease_cookie', 'MUSIC_U=NE_TOK_HIDE;__csrf=1');
+      prefMem.set('netease_last_renew_error', 'connect ECONNREFUSED 10.0.0.2:8080');
+      prefMem.set('netease_last_renew_failed_at', String(now - 50_000));
+      prefMem.set('netease_last_renew_error_source', 'confirmed');
+
+      prefMem.set('qq_last_renew_error', '502 proxy: connect ECONNREFUSED');
+      prefMem.set('qq_last_renew_failed_at', String(now - 40_000));
+
+      mockAxiosGet.mockImplementation(async url => {
+        if (url.includes('/user/detail')) {
+          return { data: { status: 1, data: { userid: '10086', nickname: 'KG' } } };
+        }
+        if (url.includes('/login/status')) {
+          return { data: { data: { profile: { userId: 20086, nickname: 'NE' }, account: { anonimousUser: false } } } };
+        }
+        if (url.includes('/health')) {
+          return { data: { ok: true, loggedIn: true, musicid: 30086, canRefresh: true } };
+        }
+        return { data: {} };
+      });
+
+      const { mountHealthRoute } = await import('../server/api/health.js');
+      const app = mockApp();
+      mountHealthRoute(app);
+
+      const rOnline = mockRes();
+      await app.routes['GET /api/health/integrations']({}, rOnline);
+      expect(rOnline.body.kugou).toMatchObject({ lastRenewError: null, lastRenewFailedAt: null });
+      expect(rOnline.body.netease).toMatchObject({ lastRenewError: 'connect ECONNREFUSED 10.0.0.2:8080', lastRenewFailedAt: now - 50_000 });
+      expect(rOnline.body.qq).toMatchObject({ lastRenewError: '502 proxy: connect ECONNREFUSED', lastRenewFailedAt: now - 40_000 });
+
+      // 2) HTTP 502 错误响应即使文案含 ECONNREFUSED，也不应误判为 api not running（upstreamReachable 保持 true）
+      const http502 = () => Object.assign(new Error('502 proxy: connect ECONNREFUSED'), { response: { status: 502 } });
+      mockAxiosGet.mockImplementation(async url => {
+        if (url.includes('/user/detail')) throw http502();
+        if (url.includes('/login/status')) throw http502();
+        if (url.includes('/health')) throw http502();
+        return { data: {} };
+      });
+
+      const rProxy502 = mockRes();
+      await app.routes['GET /api/health/integrations']({}, rProxy502);
+      expect(rProxy502.body.kugou).toMatchObject({ ok: false, upstreamReachable: true, detail: '502 proxy: connect ECONNREFUSED' });
+      expect(rProxy502.body.netease).toMatchObject({ ok: false, upstreamReachable: true, detail: '502 proxy: connect ECONNREFUSED' });
+      expect(rProxy502.body.qq).toMatchObject({ ok: false, upstreamReachable: true, detail: '502 proxy: connect ECONNREFUSED' });
+    } finally {
+      delete process.env.NETEASE_API_BASE;
+      delete process.env.QQ_API_BASE;
+    }
+  });
 });

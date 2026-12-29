@@ -108,7 +108,7 @@ async function checkKugou(now = Date.now()) {
       ...age,
       ...renewStatus,
     };
-    if (err.code === 'ECONNREFUSED' || /ECONNREFUSED/i.test(errMsg)) {
+    if (transient && (err.code === 'ECONNREFUSED' || /\bECONNREFUSED\b/i.test(errMsg))) {
       return { ...baseFail, detail: 'kugou api not running' };
     }
     const code = err.response?.data?.error_code;

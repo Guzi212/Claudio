@@ -132,7 +132,7 @@ export class QQMusicProvider extends MusicProvider {
         upstreamReachable: !transient,
         ...empty,
         ...renewStatus,
-        detail: (err?.code === 'ECONNREFUSED' || /ECONNREFUSED/i.test(errMsg))
+        detail: (transient && (err?.code === 'ECONNREFUSED' || /\bECONNREFUSED\b/i.test(errMsg)))
           ? 'qq api not running'
           : errMsg,
       };
