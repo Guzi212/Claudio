@@ -1,4 +1,5 @@
 import { dbApi as defaultDb } from '../db.js';
+import { removeTrackFromContinuePool } from '../continue-pool.js';
 
 function clampLimit(value, fallback = 20) {
   const n = Number(value);
@@ -47,6 +48,8 @@ function mapFeedback(row) {
 
 export function mountPlaysRoutes(app, deps = {}) {
   const db = deps.db || defaultDb;
+  const getRuntime = typeof deps.getRuntime === 'function' ? deps.getRuntime : () => deps.runtime;
+  const broadcast = typeof deps.broadcast === 'function' ? deps.broadcast : () => {};
 
   app.get('/api/plays', (req, res) => {
     const limit = clampLimit(req.query?.limit ?? req.query?.n);
@@ -78,6 +81,17 @@ export function mountPlaysRoutes(app, deps = {}) {
       return;
     }
     const id = db.addFeedback({ kind, kugouId, title, artist });
+    if (kind === 'dislike') {
+      const runtime = getRuntime?.();
+      if (runtime) {
+        try {
+          const pruned = removeTrackFromContinuePool(runtime, { kugouId, title, artist }, { db });
+          if (pruned.removed > 0) {
+            broadcast({ type: 'continue-pool', continuePool: pruned.continuePool });
+          }
+        } catch { /* 剔除续播池失败不影响反馈落库 */ }
+      }
+    }
     res.json({ ok: true, id, kind, title, artist, kugouId });
   });
 }

@@ -168,6 +168,56 @@ describe('POST /api/queue/external', () => {
     expect(res.body.queue).toMatchObject({ mode: 'append', added: 1, length: 3 });
   });
 
+  it('队尾已播完时 append 推进索引到新歌并清 paused / trackEnded，防止 state 广播拉回旧队尾', async () => {
+    const { app, runtime, broadcast } = setup({
+      runtime: {
+        queue: [{ title: '旧尾曲', artist: '旧人' }],
+        index: 0,
+        paused: true,
+        trackEnded: true,
+        currentTime: 240,
+        duration: 240,
+        lastSay: '',
+      },
+    });
+    const res = mockRes();
+    await app.routes['POST /api/queue/external']({
+      body: { tracks: [{ title: '新追加', artist: '周杰伦' }], mode: 'append' },
+    }, res);
+
+    expect(res.statusCode).toBe(200);
+    expect(runtime.queue.map(item => item.title)).toEqual(['旧尾曲', '新追加']);
+    expect(runtime.index).toBe(1);
+    expect(runtime.paused).toBe(false);
+    expect(runtime.trackEnded).toBe(false);
+    expect(runtime.currentTime).toBe(0);
+    expect(runtime.duration).toBe(0);
+    expect(broadcast).toHaveBeenCalledWith(expect.objectContaining({
+      type: 'state',
+      runtime: expect.objectContaining({ index: 1, paused: false, trackEnded: false }),
+    }));
+  });
+
+  it('暂停态未播完时 append 自动解除 paused，与前端 planExternalPlayback 保持一致', async () => {
+    const { app, runtime } = setup({
+      runtime: {
+        queue: [{ title: '第一首', artist: '旧人' }, { title: '第二首', artist: '旧人' }],
+        index: 0,
+        paused: true,
+        trackEnded: false,
+        lastSay: '',
+      },
+    });
+    const res = mockRes();
+    await app.routes['POST /api/queue/external']({
+      body: { tracks: [{ title: '新追加', artist: '周杰伦' }], mode: 'append' },
+    }, res);
+
+    expect(res.statusCode).toBe(200);
+    expect(runtime.index).toBe(0);
+    expect(runtime.paused).toBe(false);
+  });
+
   it('target=kugou_playlist 不碰播放队列，默认歌单名 Claudio推荐', async () => {
     const { app, runtime, writeTracks, addPlay, broadcast } = setup({
       runtime: { queue: [{ title: '旧歌', artist: '旧人' }], index: 0, paused: false, lastSay: '' },

@@ -8,7 +8,9 @@ import {
   resolveBootProgress,
   shouldFallbackSyncAfterEndReport,
   shouldFlushPendingEnd,
+  shouldIgnorePendingAnonLeader,
   shouldPrefetchNextTrack,
+  shouldRecoverEndedTailOnSync,
   shouldSkipEndedPauseSync,
 } from '../pwa/playback-recovery.js';
 
@@ -159,11 +161,17 @@ describe('播放失败恢复与队尾续播容错决策', () => {
       { ok: true, continued: true, index: 20, queueOffset: 40 },
       { index: 20, offset: 40 },
     )).toEqual({ retry: false, sync: false });
-    // 返回 stale → 回拉对齐
+    // 返回 stale 且服务端已推进/换曲 → 回拉对齐
     expect(shouldFallbackSyncAfterEndReport(
       { ok: true, continued: false, stale: true, index: 20, queueOffset: 40 },
       { index: 23, offset: 36 },
     )).toEqual({ retry: false, sync: true });
+    // 返回 stale 但服务端仍停在同一队尾位置（瞬态拒绝）→ 重试而非丢弃
+    expect(shouldFallbackSyncAfterEndReport(
+      { ok: true, continued: false, stale: true, index: 23, queueOffset: 36 },
+      { index: 23, offset: 36 },
+      { continuePoolActive: true },
+    )).toEqual({ retry: true, sync: false });
     // 无续播池正常结束 → 不重试也不回拉
     expect(shouldFallbackSyncAfterEndReport(
       { ok: true, continued: false, stale: false, index: 3, queueOffset: 0 },
@@ -313,5 +321,105 @@ describe('移动端连播预取缓存与队内自然结束判定', () => {
     expect(shouldSkipEndedPauseSync({ audioEnded: true, index: 2, queueLength: 3 })).toBe(false);
     expect(shouldSkipEndedPauseSync({ audioEnded: false, index: 0, queueLength: 3 })).toBe(false);
     expect(shouldSkipEndedPauseSync({ audioEnded: true, index: 0, queueLength: 0 })).toBe(false);
+  });
+
+  it('peekCachedTrackSrc 对超过 TTL 的预解析 queuedAt 直链返回 null，未过期或缺省仍命中', () => {
+    const now = 1_700_000_000_000;
+    const staleQueuedAt = new Date(now - PREFETCH_URL_TTL_MS - 1000).toISOString();
+    const freshQueuedAt = new Date(now - 60_000).toISOString();
+    expect(peekCachedTrackSrc({
+      kugouId: 'H-STALE',
+      audioUrl: '/api/proxy?u=old',
+      audioQuality: 'flac',
+      queuedAt: staleQueuedAt,
+    }, { compact: false, now })).toBeNull();
+    expect(peekCachedTrackSrc({
+      kugouId: 'H-FRESH',
+      audioUrl: '/api/proxy?u=fresh',
+      audioQuality: 'flac',
+      queuedAt: freshQueuedAt,
+    }, { compact: false, now })).toEqual({ url: '/api/proxy?u=fresh', quality: 'flac' });
+    expect(peekCachedTrackSrc({
+      kugouId: 'H-NO-TS',
+      audioUrl: '/api/proxy?u=ok',
+      audioQuality: 'flac',
+    }, { compact: false, now })).toEqual({ url: '/api/proxy?u=ok', quality: 'flac' });
+  });
+
+  it('shouldIgnorePendingAnonLeader 仅在等待 identify 确认期间忽略 anon-* 占位身份', () => {
+    expect(shouldIgnorePendingAnonLeader({ clientId: 'anon-1', kind: 'pwa' }, { awaitingIdentify: true })).toBe(true);
+    expect(shouldIgnorePendingAnonLeader({ clientId: 'anon-42', kind: 'pwa' }, { awaitingIdentify: false })).toBe(false);
+    expect(shouldIgnorePendingAnonLeader({ clientId: 'desktop-abc', kind: 'electron' }, { awaitingIdentify: true })).toBe(false);
+    expect(shouldIgnorePendingAnonLeader(null, { awaitingIdentify: true })).toBe(false);
+  });
+
+  it('shouldRecoverEndedTailOnSync 仅在桌面 leader 停于已播完队尾且续播池活跃时返回 true', () => {
+    const remote = {
+      queue: [{ kugouId: 'h1' }, { kugouId: 'h2' }],
+      index: 1,
+      queueOffset: 8,
+    };
+    expect(shouldRecoverEndedTailOnSync({
+      standalone: false,
+      isFollower: false,
+      continuePoolActive: true,
+      audioEnded: true,
+      audioBound: true,
+      prevAbsoluteIndex: 9,
+      prevTrackKey: 'id:h2',
+      remote,
+    })).toBe(true);
+    expect(shouldRecoverEndedTailOnSync({
+      standalone: false,
+      isFollower: true,
+      continuePoolActive: true,
+      audioEnded: true,
+      audioBound: true,
+      prevAbsoluteIndex: 9,
+      prevTrackKey: 'id:h2',
+      remote,
+    })).toBe(false);
+    expect(shouldRecoverEndedTailOnSync({
+      standalone: true,
+      isFollower: false,
+      continuePoolActive: true,
+      audioEnded: true,
+      audioBound: true,
+      prevAbsoluteIndex: 9,
+      prevTrackKey: 'id:h2',
+      remote,
+    })).toBe(false);
+    expect(shouldRecoverEndedTailOnSync({
+      standalone: false,
+      isFollower: false,
+      continuePoolActive: true,
+      audioEnded: true,
+      audioBound: true,
+      prevAbsoluteIndex: 8,
+      prevTrackKey: 'id:h2',
+      remote,
+    })).toBe(false);
+    expect(shouldRecoverEndedTailOnSync({
+      standalone: false,
+      isFollower: false,
+      continuePoolActive: true,
+      audioEnded: false,
+      audioBound: true,
+      prevAbsoluteIndex: 9,
+      prevTrackKey: 'id:h2',
+      remote,
+    })).toBe(false);
+  });
+
+  it('player.js 与 app.js 接入 WS 占位身份防护、请求复用、超时与队尾延后暂停', () => {
+    const playerJs = fs.readFileSync('./pwa/views/player.js', 'utf8');
+    const appJs = fs.readFileSync('./pwa/app.js', 'utf8');
+    expect(appJs).toContain('applyLeader(evt.leader, { awaitingIdentify })');
+    expect(appJs).toContain('sendIdentify(socket)');
+    expect(playerJs).toContain('activeEndReportPromise');
+    expect(playerJs).toContain('shouldIgnorePendingAnonLeader(leader, { awaitingIdentify })');
+    expect(playerJs).toContain('shouldRecoverEndedTailOnSync({');
+    expect(playerJs).toContain('deferTailPause');
+    expect(playerJs).toContain('new AbortController()');
   });
 });

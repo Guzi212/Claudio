@@ -7,6 +7,7 @@ import { resolveReadUserFile } from '../services/user-files.js';
 import * as defaultSettings from '../services/settings.js';
 import { readSessionNote, writeSessionNote, clearSessionNote } from '../services/session-note.js';
 import { activeScene, applyScene, continuousListenMinutes } from '../playback-control.js';
+import { removeTrackFromContinuePool } from '../continue-pool.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_ROOT = path.resolve(__dirname, '../..');
@@ -381,6 +382,19 @@ export function mountMemoryRoutes(app, deps = {}) {
             title: effectiveTitle,
             artist: effectiveArtist,
           });
+          const runtime = getRuntime?.();
+          if (runtime) {
+            try {
+              const pruned = removeTrackFromContinuePool(runtime, {
+                kugouId: effectiveHash,
+                title: effectiveTitle,
+                artist: effectiveArtist,
+              }, { db });
+              if (pruned.removed > 0) {
+                broadcast({ type: 'continue-pool', continuePool: pruned.continuePool });
+              }
+            } catch { /* 剔除续播池失败不影响遥测落库 */ }
+          }
         }
         if (typeof db.upsertMemoryTrait === 'function' && (outcome === 'completed' || outcome === 'skipped' || outcome === 'disliked')) {
           try { syncLearnedTraits(db, { now: ts }); } catch { /* */ }
@@ -410,6 +424,19 @@ export function mountMemoryRoutes(app, deps = {}) {
         }
         if (typeof db.upsertMemoryTrait === 'function') {
           try { syncLearnedTraits(db, { now: ts }); } catch { /* */ }
+        }
+        const runtime = getRuntime?.();
+        if (runtime) {
+          try {
+            const pruned = removeTrackFromContinuePool(runtime, {
+              kugouId: kugouId || null,
+              title,
+              artist,
+            }, { db });
+            if (pruned.removed > 0) {
+              broadcast({ type: 'continue-pool', continuePool: pruned.continuePool });
+            }
+          } catch { /* 剔除续播池失败不影响遥测落库 */ }
         }
         res.json({ ok: true, id: fbId });
         return;
