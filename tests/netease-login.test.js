@@ -12,6 +12,8 @@ import {
   needsRenew,
   ensureLogin,
   runRefreshTick,
+  startAutoRefresh,
+  stopAutoRefresh,
 } from '../server/services/netease-login.js';
 import { mountNeteaseReloginRoutes } from '../server/api/netease-relogin.js';
 
@@ -43,6 +45,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  stopAutoRefresh();
   delete process.env.NETEASE_API_BASE;
   delete process.env.NETEASE_COOKIE;
   delete process.env.NETEASE_REFRESH_INTERVAL_HOURS;
@@ -259,5 +262,105 @@ describe('netease 低频续期与无凭证降级', () => {
     await routes['POST /api/netease/relogin/start']({}, res);
     expect(res.statusCode).toBe(400);
     expect(res.body.ok).toBe(false);
+  });
+
+  it('默认探活遇 AggregateError/ECONNREFUSED 时不调 /login/refresh、不落盘假续期错误、返回 transient:true', async () => {
+    const now = 1_760_000_000_000;
+    const db = fakeDb({
+      [COOKIE_PREF]: 'MUSIC_U=SAVED_U;__csrf=C1',
+      [REFRESHED_AT_PREF]: String(now - 48 * HOUR),
+    });
+    const agg = new AggregateError([
+      Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:33401'), { code: 'ECONNREFUSED' }),
+      Object.assign(new Error('connect ECONNREFUSED ::1:33401'), { code: 'ECONNREFUSED' }),
+    ], '');
+    const httpGet = vi.fn(async () => { throw agg; });
+
+    const out = await ensureLogin({ db, httpGet, now });
+    expect(out).toEqual({ ok: false, source: null, transient: true });
+    expect(httpGet).toHaveBeenCalledTimes(1);
+    expect(httpGet.mock.calls[0][0]).toContain('/login/status');
+    expect(db._store.get('netease_last_renew_error')).toBeUndefined();
+  });
+
+  it('runRefreshTick 到点遇 ECONNREFUSED 时不写 netease_last_renew_error', async () => {
+    const now = 1_760_000_000_000;
+    const db = fakeDb({
+      [COOKIE_PREF]: 'MUSIC_U=OLD_U;__csrf=C1',
+      [REFRESHED_AT_PREF]: String(now - 25 * HOUR),
+    });
+    const refused = Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:33401'), { code: 'ECONNREFUSED' });
+
+    const out1 = await runRefreshTick({ db, httpGet: vi.fn(async () => { throw refused; }), log: () => {}, now });
+    expect(out1.ok).toBe(false);
+    expect(out1.transient).toBe(true);
+    expect(db._store.get('netease_last_renew_error')).toBeUndefined();
+
+    const httpGet = fakeGet({
+      '/login/status': () => ({ data: { data: { profile: { userId: 1, nickname: 'N' }, account: { anonimousUser: false } } } }),
+      '/login/refresh': () => { throw refused; },
+    });
+    const out2 = await runRefreshTick({ db, httpGet, log: () => {}, now });
+    expect(out2.ok).toBe(false);
+    expect(out2.transient).toBe(true);
+    expect(db._store.get('netease_last_renew_error')).toBeUndefined();
+  });
+
+  it('ensureLogin 探活成功后清除残留 ECONNREFUSED，但保留真实续期错误', async () => {
+    const now = 1_760_000_000_000;
+    const okGet = fakeGet({
+      '/login/status': () => ({ data: { data: { profile: { userId: 1, nickname: 'N' }, account: { anonimousUser: false } } } }),
+    });
+    const dbTransient = fakeDb({
+      [COOKIE_PREF]: 'MUSIC_U=U1;__csrf=C1',
+      [REFRESHED_AT_PREF]: String(now - 1 * HOUR),
+      netease_last_renew_error: 'connect ECONNREFUSED 127.0.0.1:33401',
+      netease_last_renew_failed_at: String(now - 10_000),
+    });
+    expect(await ensureLogin({ db: dbTransient, httpGet: okGet, now })).toEqual({ ok: true, source: 'db' });
+    expect(dbTransient._store.get('netease_last_renew_error')).toBeUndefined();
+
+    const dbReal = fakeDb({
+      [COOKIE_PREF]: 'MUSIC_U=U1;__csrf=C1',
+      [REFRESHED_AT_PREF]: String(now - 1 * HOUR),
+      netease_last_renew_error: '/login/refresh 返回 code=401',
+      netease_last_renew_failed_at: String(now - 10_000),
+    });
+    expect(await ensureLogin({ db: dbReal, httpGet: okGet, now })).toEqual({ ok: true, source: 'db' });
+    expect(dbReal._store.get('netease_last_renew_error')).toBe('/login/refresh 返回 code=401');
+  });
+
+  it('startAutoRefresh initialRetry 遇瞬时失败最多短延迟重试 2 次并可自愈', async () => {
+    const now = 1_760_000_000_000;
+    const db = fakeDb({
+      [COOKIE_PREF]: 'MUSIC_U=U1;__csrf=C1',
+      [REFRESHED_AT_PREF]: String(now - 1 * HOUR),
+      netease_last_renew_error: 'connect ECONNREFUSED 127.0.0.1:33401',
+      netease_last_renew_failed_at: String(now - 10_000),
+    });
+    let calls = 0;
+    const httpGet = vi.fn(async () => {
+      calls += 1;
+      if (calls === 1) {
+        throw Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:33401'), { code: 'ECONNREFUSED' });
+      }
+      return { data: { data: { profile: { userId: 1, nickname: 'N' }, account: { anonimousUser: false } } } };
+    });
+
+    startAutoRefresh({ initialRetry: true, retryDelayMs: 15, db, httpGet, now });
+    await new Promise(resolve => setTimeout(resolve, 120));
+    stopAutoRefresh();
+    expect(calls).toBe(2);
+    expect(db._store.get('netease_last_renew_error')).toBeUndefined();
+
+    let downCalls = 0;
+    const downGet = vi.fn(async () => {
+      downCalls += 1;
+      throw Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:33401'), { code: 'ECONNREFUSED' });
+    });
+    startAutoRefresh({ initialRetry: true, retryDelayMs: 15, db: fakeDb({ [COOKIE_PREF]: 'MUSIC_U=U1;__csrf=C1' }), httpGet: downGet, now });
+    await new Promise(resolve => setTimeout(resolve, 140));
+    stopAutoRefresh();
+    expect(downCalls).toBe(2);
   });
 });

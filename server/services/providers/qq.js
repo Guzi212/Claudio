@@ -3,7 +3,12 @@ import { dbApi } from '../../db.js';
 import { axiosProxyOptions } from '../../outbound-proxy.js';
 import { getWithDefault as getSettingWithDefault } from '../settings.js';
 import { REFRESHED_AT_PREF as QQ_REFRESHED_AT_PREF } from '../qq-login.js';
-import { readRenewFailure } from '../renew-status.js';
+import {
+  clearTransientRenewFailure,
+  extractErrorMessage,
+  isTransientUpstreamError,
+  readRenewFailure,
+} from '../renew-status.js';
 import {
   MusicProvider,
   decodeTrackId,
@@ -69,12 +74,15 @@ export class QQMusicProvider extends MusicProvider {
         return {
           ok: Boolean(d.ok),
           configured: true,
+          upstreamReachable: true,
           ...empty,
           ...renewStatus,
           detail: d.detail || 'online · unauthenticated (search only)',
         };
       }
 
+      clearTransientRenewFailure('qq', { db: dbApi });
+      const liveRenewStatus = readRenewFailure('qq', { db: dbApi });
       const dbUpdatedAt = Number(dbApi.getPref?.(QQ_REFRESHED_AT_PREF)) || 0;
       const updatedAt = Number(d.credentialCreatedAt || dbUpdatedAt) || null;
       const ageMs = updatedAt
@@ -101,6 +109,7 @@ export class QQMusicProvider extends MusicProvider {
         ok: Boolean(d.ok),
         configured: true,
         loggedIn: true,
+        upstreamReachable: true,
         musicid,
         account: musicid ? String(musicid) : null,
         canRefresh,
@@ -111,16 +120,21 @@ export class QQMusicProvider extends MusicProvider {
         expiresAt,
         expiresInHours,
         ...(expired ? { expired: true } : {}),
-        ...renewStatus,
+        ...liveRenewStatus,
         detail: detailParts.join(' · '),
       };
     } catch (err) {
+      const transient = isTransientUpstreamError(err);
+      const errMsg = extractErrorMessage(err) || err.message;
       return {
         ok: false,
         configured: true,
+        upstreamReachable: !transient,
         ...empty,
         ...renewStatus,
-        detail: err.code === 'ECONNREFUSED' ? 'qq api not running' : err.message,
+        detail: (err?.code === 'ECONNREFUSED' || /ECONNREFUSED/i.test(errMsg))
+          ? 'qq api not running'
+          : errMsg,
       };
     }
   }

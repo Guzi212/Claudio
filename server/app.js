@@ -671,34 +671,9 @@ export async function start() {
   warnRemovedInternalBrain({ db: dbApi });
   warnRemovedResidentDj({ db: dbApi });
 
-  const login = await ensureLogin();
-  if (!login.ok) {
-    console.warn('[claudio] 警告：KuGou 登录未通过，搜索 / 播放可能受限。可继续启动以便先测试 Chat。');
-  }
-
-  if (musicService.providers.netease?.isEnabled?.()) {
-    ensureNeteaseLogin()
-      .then(async res => {
-        if (res.ok) return;
-        const cookie = await musicService.providers.netease.ensureCookie();
-        console.log(cookie
-          ? '[netease] 匿名会话已就绪'
-          : '[netease] 已启用（使用上游内置匿名会话）');
-      })
-      .catch(err => console.warn('[netease] 预热跳过:', err.message));
-    startNeteaseAutoRefresh();
-  }
-
-  if (musicService.providers.qq?.isEnabled?.()) {
-    ensureQQLogin().catch(err => console.warn('[qq] 登录态自检跳过:', err.message));
-    startQQAutoRefresh();
-  }
-
-  // 后台低频续期：只有在距上次成功续期超过 KUGOU_REFRESH_INTERVAL_HOURS（默认 24h）
-  // 时才真正调 /login/token，避免「每次启动都登录」被上游风控。
-  startAutoRefresh();
-
+  let shuttingDown = false;
   const stopAllBackground = () => {
+    shuttingDown = true;
     stopAutoRefresh();
     stopNeteaseAutoRefresh();
     stopQQAutoRefresh();
@@ -707,12 +682,71 @@ export async function start() {
   process.on('SIGINT', () => { stopAllBackground(); process.exit(0); });
   process.on('SIGTERM', () => { stopAllBackground(); process.exit(0); });
 
-  server.listen(PORT, HOST, () => {
-    const shownHost = HOST === '0.0.0.0' || HOST === '::' ? '127.0.0.1' : HOST;
-    console.log(`[claudio] listening on ${HOST}:${PORT}`);
-    console.log(`[claudio] PWA:    http://${shownHost}:${PORT}/`);
-    console.log(`[claudio] health: http://${shownHost}:${PORT}/api/health`);
+  await new Promise((resolve, reject) => {
+    const onError = err => {
+      server.off('listening', onListening);
+      reject(err);
+    };
+    const onListening = () => {
+      server.off('error', onError);
+      resolve();
+    };
+    server.once('error', onError);
+    server.once('listening', onListening);
+    server.listen(PORT, HOST);
   });
+
+  const shownHost = HOST === '0.0.0.0' || HOST === '::' ? '127.0.0.1' : HOST;
+  console.log(`[claudio] listening on ${HOST}:${PORT}`);
+  console.log(`[claudio] PWA:    http://${shownHost}:${PORT}/`);
+  console.log(`[claudio] health: http://${shownHost}:${PORT}/api/health`);
+
+  const login = await ensureLogin();
+  if (!login.ok && login.transient) {
+    console.warn('[claudio] 警告：KuGou 上游服务暂不可达，已跳过本次续期报错并安排短延迟重试。');
+  } else if (!login.ok) {
+    console.warn('[claudio] 警告：KuGou 登录未通过，搜索 / 播放可能受限。可继续启动以便先测试 Chat。');
+  }
+
+  if (musicService.providers.netease?.isEnabled?.()) {
+    ensureNeteaseLogin()
+      .then(async res => {
+        if (shuttingDown) return;
+        if (res?.transient) {
+          console.warn('[netease] 上游服务暂不可达，跳过预热并安排短延迟重试');
+          startNeteaseAutoRefresh({ initialRetry: true });
+          return;
+        }
+        startNeteaseAutoRefresh();
+        if (res?.ok) return;
+        const cookie = await musicService.providers.netease.ensureCookie();
+        console.log(cookie
+          ? '[netease] 匿名会话已就绪'
+          : '[netease] 已启用（使用上游内置匿名会话）');
+      })
+      .catch(err => {
+        console.warn('[netease] 预热跳过:', err.message);
+        if (!shuttingDown) startNeteaseAutoRefresh();
+      });
+  }
+
+  if (musicService.providers.qq?.isEnabled?.()) {
+    ensureQQLogin()
+      .then(res => {
+        if (shuttingDown) return;
+        startQQAutoRefresh({ initialRetry: Boolean(res?.transient) });
+      })
+      .catch(err => {
+        console.warn('[qq] 登录态自检跳过:', err.message);
+        if (!shuttingDown) startQQAutoRefresh();
+      });
+  }
+
+  // 后台低频续期：只有在距上次成功续期超过 KUGOU_REFRESH_INTERVAL_HOURS（默认 24h）
+  // 时才真正调 /login/token，避免「每次启动都登录」被上游风控。
+  if (!shuttingDown) {
+    startAutoRefresh({ initialRetry: Boolean(login?.transient) });
+  }
 
   return instance;
 }

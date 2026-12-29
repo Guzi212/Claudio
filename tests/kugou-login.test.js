@@ -6,6 +6,8 @@ import {
   renewToken,
   needsRenew,
   runRefreshTick,
+  startAutoRefresh,
+  stopAutoRefresh,
   refreshIntervalMs,
   COOKIE_PREF,
   REFRESHED_AT_PREF,
@@ -23,6 +25,7 @@ function fakeDb(initial = {}) {
 }
 
 afterEach(() => {
+  stopAutoRefresh();
   delete process.env.KUGOU_REFRESH_INTERVAL_HOURS;
 });
 
@@ -282,5 +285,109 @@ describe('ensureLogin', () => {
     const out = await ensureLogin({ db, httpGet, isAlive: async () => false, hint, now: Date.now() });
     expect(out).toEqual({ ok: false, source: null });
     expect(hint).toHaveBeenCalledTimes(1);
+  });
+
+  it('默认探活遇 AggregateError/ECONNREFUSED 时不调 /login/token、不落盘假续期错误、返回 transient:true', async () => {
+    const db = fakeDb({
+      [COOKIE_PREF]: 'token=OLD; userid=1; dfid=D1',
+      [REFRESHED_AT_PREF]: String(Date.now() - 40 * HOUR),
+    });
+    const e1 = Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:33400'), { code: 'ECONNREFUSED' });
+    const e2 = Object.assign(new Error('connect ECONNREFUSED ::1:33400'), { code: 'ECONNREFUSED' });
+    const agg = new AggregateError([e1, e2], '');
+    const httpGet = vi.fn(async () => { throw agg; });
+    const hint = vi.fn();
+
+    const out = await ensureLogin({ db, httpGet, hint, now: Date.now() });
+    expect(out).toEqual({ ok: false, source: null, transient: true });
+    expect(httpGet).toHaveBeenCalledTimes(1);
+    expect(httpGet.mock.calls[0][0]).toContain('/user/detail');
+    expect(httpGet.mock.calls.some(c => String(c[0]).includes('/login/token'))).toBe(false);
+    expect(db._store.get('kugou_last_renew_error')).toBeUndefined();
+    expect(hint).not.toHaveBeenCalled();
+  });
+
+  it('runRefreshTick 到点遇 ECONNREFUSED 时不写 kugou_last_renew_error（探活与续期均保护）', async () => {
+    const now = 1_700_000_000_000;
+    const db = fakeDb({
+      [COOKIE_PREF]: 'token=OLD; userid=1',
+      [REFRESHED_AT_PREF]: String(now - 25 * HOUR),
+    });
+    const refused = Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:33400'), { code: 'ECONNREFUSED' });
+
+    const probeFailGet = vi.fn(async () => { throw refused; });
+    const out1 = await runRefreshTick({ db, httpGet: probeFailGet, log: () => {}, now });
+    expect(out1.ok).toBe(false);
+    expect(out1.transient).toBe(true);
+    expect(db._store.get('kugou_last_renew_error')).toBeUndefined();
+
+    const renewFailGet = vi.fn(async url => {
+      if (url.includes('/user/detail')) return { data: { status: 1, userid: '1' } };
+      throw refused;
+    });
+    const out2 = await runRefreshTick({ db, httpGet: renewFailGet, log: () => {}, now });
+    expect(out2.ok).toBe(false);
+    expect(out2.transient).toBe(true);
+    expect(db._store.get('kugou_last_renew_error')).toBeUndefined();
+  });
+
+  it('ensureLogin 探活成功后清除残留 ECONNREFUSED，但保留真实 502 ERR_ASSERTION 续期失败', async () => {
+    const now = 1_700_000_000_000;
+    const dbTransient = fakeDb({
+      [COOKIE_PREF]: 'token=T; userid=1; dfid=D1',
+      [REFRESHED_AT_PREF]: String(now - 1 * HOUR),
+      kugou_last_renew_error: 'connect ECONNREFUSED 127.0.0.1:33400; connect ECONNREFUSED ::1:33400',
+      kugou_last_renew_failed_at: String(now - 600_000),
+    });
+    const okGet = vi.fn(async () => ({ data: { status: 1, userid: '1' } }));
+    const res1 = await ensureLogin({ db: dbTransient, httpGet: okGet, hint: vi.fn(), now });
+    expect(res1).toEqual({ ok: true, source: 'db' });
+    expect(dbTransient._store.get('kugou_last_renew_error')).toBe('');
+    expect(dbTransient._store.get('kugou_last_renew_failed_at')).toBe('');
+
+    const dbReal = fakeDb({
+      [COOKIE_PREF]: 'token=T; userid=1; dfid=D1',
+      [REFRESHED_AT_PREF]: String(now - 1 * HOUR),
+      kugou_last_renew_error: '502 ERR_ASSERTION actual:socks5',
+      kugou_last_renew_failed_at: String(now - 600_000),
+    });
+    const res2 = await ensureLogin({ db: dbReal, httpGet: okGet, hint: vi.fn(), now });
+    expect(res2).toEqual({ ok: true, source: 'db' });
+    expect(dbReal._store.get('kugou_last_renew_error')).toBe('502 ERR_ASSERTION actual:socks5');
+  });
+
+  it('startAutoRefresh initialRetry 遇瞬时失败最多短延迟重试 2 次并可自愈', async () => {
+    const now = 1_700_000_000_000;
+    const db = fakeDb({
+      [COOKIE_PREF]: 'token=T; userid=1; dfid=D1',
+      [REFRESHED_AT_PREF]: String(now - 1 * HOUR),
+      kugou_last_renew_error: 'connect ECONNREFUSED 127.0.0.1:33400',
+      kugou_last_renew_failed_at: String(now - 10_000),
+    });
+    let calls = 0;
+    const httpGet = vi.fn(async () => {
+      calls += 1;
+      if (calls === 1) {
+        throw Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:33400'), { code: 'ECONNREFUSED' });
+      }
+      return { data: { status: 1, userid: '1' } };
+    });
+
+    startAutoRefresh({ initialRetry: true, retryDelayMs: 15, db, httpGet, hint: vi.fn(), now });
+    await new Promise(resolve => setTimeout(resolve, 120));
+    stopAutoRefresh();
+    expect(calls).toBe(2);
+    expect(db._store.get('kugou_last_renew_error')).toBe('');
+
+    // 持续断连时最多短重试 2 次后停止
+    let alwaysDownCalls = 0;
+    const downGet = vi.fn(async () => {
+      alwaysDownCalls += 1;
+      throw Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:33400'), { code: 'ECONNREFUSED' });
+    });
+    startAutoRefresh({ initialRetry: true, retryDelayMs: 15, db: fakeDb({ [COOKIE_PREF]: 'token=T; userid=1; dfid=D1' }), httpGet: downGet, hint: vi.fn(), now });
+    await new Promise(resolve => setTimeout(resolve, 140));
+    stopAutoRefresh();
+    expect(alwaysDownCalls).toBe(2);
   });
 });

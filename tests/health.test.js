@@ -382,4 +382,65 @@ describe('mountHealthRoute', () => {
     });
     expect(JSON.stringify(rFailed.body)).not.toContain('KG_TOK_HIDE');
   });
+
+  it('在线且已登录时自动清除残留瞬时断连错误，但保留真实续期失败；上游断连返回 upstreamReachable:false', async () => {
+    const now = Date.now();
+    process.env.NETEASE_API_BASE = 'http://127.0.0.1:33401';
+    process.env.QQ_API_BASE = 'http://127.0.0.1:33402';
+
+    try {
+      prefMem.set('kugou_cookie', 'token=KG_TOK_HIDE;userid=10086');
+      prefMem.set('kugou_last_renew_error', 'connect ECONNREFUSED 127.0.0.1:33400; connect ECONNREFUSED ::1:33400');
+      prefMem.set('kugou_last_renew_failed_at', String(now - 60_000));
+      prefMem.set('netease_cookie', 'MUSIC_U=NE_TOK_HIDE;__csrf=1');
+      prefMem.set('netease_last_renew_error', 'connect ECONNREFUSED 127.0.0.1:33401');
+      prefMem.set('netease_last_renew_failed_at', String(now - 60_000));
+      prefMem.set('qq_last_renew_error', '登录鉴权参数无效或已过期');
+      prefMem.set('qq_last_renew_failed_at', String(now - 60_000));
+
+      mockAxiosGet.mockImplementation(async url => {
+        if (url.includes('/user/detail')) {
+          return { data: { status: 1, data: { userid: '10086', nickname: 'KG' } } };
+        }
+        if (url.includes('/login/status')) {
+          return { data: { data: { profile: { userId: 20086, nickname: 'NE' }, account: { anonimousUser: false } } } };
+        }
+        if (url.includes('/health')) {
+          return { data: { ok: true, loggedIn: true, musicid: 30086, canRefresh: true } };
+        }
+        return { data: {} };
+      });
+
+      const { mountHealthRoute } = await import('../server/api/health.js');
+      const app = mockApp();
+      mountHealthRoute(app);
+
+      const rCleared = mockRes();
+      await app.routes['GET /api/health/integrations']({}, rCleared);
+      expect(rCleared.body.kugou).toMatchObject({ ok: true, loggedIn: true, upstreamReachable: true, lastRenewError: null, lastRenewFailedAt: null });
+      expect(rCleared.body.netease).toMatchObject({ ok: true, loggedIn: true, upstreamReachable: true, lastRenewError: null, lastRenewFailedAt: null });
+      expect(rCleared.body.qq).toMatchObject({ ok: true, loggedIn: true, upstreamReachable: true, lastRenewError: '登录鉴权参数无效或已过期' });
+
+      // 模拟三源遇 AggregateError(ECONNREFUSED)
+      const agg = codePort => new AggregateError([
+        Object.assign(new Error(`connect ECONNREFUSED 127.0.0.1:${codePort}`), { code: 'ECONNREFUSED' }),
+        Object.assign(new Error(`connect ECONNREFUSED ::1:${codePort}`), { code: 'ECONNREFUSED' }),
+      ], '');
+      mockAxiosGet.mockImplementation(async url => {
+        if (url.includes('/user/detail')) throw agg(33400);
+        if (url.includes('/login/status')) throw agg(33401);
+        if (url.includes('/health')) throw agg(33402);
+        return { data: {} };
+      });
+
+      const rOffline = mockRes();
+      await app.routes['GET /api/health/integrations']({}, rOffline);
+      expect(rOffline.body.kugou).toMatchObject({ ok: false, loggedIn: false, upstreamReachable: false, detail: 'kugou api not running' });
+      expect(rOffline.body.netease).toMatchObject({ ok: false, loggedIn: false, upstreamReachable: false, detail: 'netease api not running' });
+      expect(rOffline.body.qq).toMatchObject({ ok: false, loggedIn: false, upstreamReachable: false, detail: 'qq api not running' });
+    } finally {
+      delete process.env.NETEASE_API_BASE;
+      delete process.env.QQ_API_BASE;
+    }
+  });
 });

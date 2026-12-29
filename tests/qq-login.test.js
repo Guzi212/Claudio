@@ -7,6 +7,7 @@ import {
   renewToken,
   ensureLogin,
   runRefreshTick,
+  stopAutoRefresh,
 } from '../server/services/qq-login.js';
 import {
   startQQRelogin,
@@ -31,6 +32,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  stopAutoRefresh();
   delete process.env.QQ_API_BASE;
   delete process.env.QQ_REFRESH_INTERVAL_HOURS;
 });
@@ -254,5 +256,52 @@ describe('QQ 低频续期与防风控保护', () => {
     const out = await renewToken({ httpPost, db: fakeDb() });
     expect(out.ok).toBe(false);
     expect(out.reason).toContain('/login/refresh');
+  });
+
+  it('遇 ECONNREFUSED 时不写 qq_last_renew_error，探活成功后清除残留瞬时错误并保留真实过期错误', async () => {
+    const now = 1_760_000_000_000;
+    const refused = Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:33402'), { code: 'ECONNREFUSED' });
+    const db = fakeDb({ [REFRESHED_AT_PREF]: String(now - 26 * HOUR) });
+
+    const outEnsure = await ensureLogin({ db, httpGet: vi.fn(async () => { throw refused; }), httpPost: vi.fn(), now });
+    expect(outEnsure).toEqual({ ok: false, source: null, transient: true });
+    expect(db._store.get('qq_last_renew_error')).toBeUndefined();
+
+    const outTick = await runRefreshTick({
+      db,
+      httpGet: async () => ({ ok: true, loggedIn: true, musicid: 99, canRefresh: true, credentialAgeMs: 26 * HOUR }),
+      httpPost: async () => { throw refused; },
+      log: () => {},
+      now,
+    });
+    expect(outTick.ok).toBe(false);
+    expect(outTick.transient).toBe(true);
+    expect(db._store.get('qq_last_renew_error')).toBeUndefined();
+
+    const dbTransient = fakeDb({
+      [REFRESHED_AT_PREF]: String(now - 1 * HOUR),
+      qq_last_renew_error: 'connect ECONNREFUSED 127.0.0.1:33402',
+      qq_last_renew_failed_at: String(now - 10_000),
+    });
+    await ensureLogin({
+      db: dbTransient,
+      httpGet: async () => ({ ok: true, loggedIn: true, musicid: 99, canRefresh: true, credentialCreatedAt: now - 1 * HOUR, expired: false }),
+      httpPost: vi.fn(),
+      now,
+    });
+    expect(dbTransient._store.get('qq_last_renew_error')).toBe('');
+
+    const dbReal = fakeDb({
+      [REFRESHED_AT_PREF]: String(now - 1 * HOUR),
+      qq_last_renew_error: '登录鉴权参数无效或已过期',
+      qq_last_renew_failed_at: String(now - 10_000),
+    });
+    await ensureLogin({
+      db: dbReal,
+      httpGet: async () => ({ ok: true, loggedIn: true, musicid: 99, canRefresh: true, credentialCreatedAt: now - 1 * HOUR, expired: false }),
+      httpPost: vi.fn(),
+      now,
+    });
+    expect(dbReal._store.get('qq_last_renew_error')).toBe('登录鉴权参数无效或已过期');
   });
 });
