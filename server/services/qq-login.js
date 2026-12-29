@@ -8,10 +8,19 @@ import axios from 'axios';
 import 'dotenv/config';
 import { dbApi } from '../db.js';
 import { axiosProxyOptions } from '../outbound-proxy.js';
-import { clearRenewFailure, recordRenewFailure } from './renew-status.js';
+import {
+  clearRenewFailure,
+  clearTransientRenewFailure,
+  extractErrorMessage,
+  isTransientUpstreamError,
+  recordRenewFailure,
+} from './renew-status.js';
 
 export const REFRESHED_AT_PREF = 'qq_token_refreshed_at';
 export const MUSICID_PREF = 'qq_musicid';
+
+const MAX_TRANSIENT_RETRIES = 2;
+const DEFAULT_RETRY_DELAY_MS = 15_000;
 
 export function qqBaseUrl() {
   return String(process.env.QQ_API_BASE || '').trim().replace(/\/+$/, '');
@@ -51,7 +60,12 @@ export async function fetchQQLoginStatus({ httpGet = defaultGet } = {}) {
     const data = await httpGet(`${base}/login/status`);
     return data && typeof data === 'object' ? data : { ok: false, loggedIn: false };
   } catch (err) {
-    return { ok: false, loggedIn: false, reason: err.message };
+    return {
+      ok: false,
+      loggedIn: false,
+      ...(isTransientUpstreamError(err) ? { transient: true } : {}),
+      reason: extractErrorMessage(err) || 'status check failed',
+    };
   }
 }
 
@@ -71,7 +85,11 @@ export async function renewToken({
     if (status === 404) {
       return { ok: false, reason: 'qq wrapper 尚未支持 /login/refresh（重启 wrapper 后生效）' };
     }
-    return { ok: false, reason: err.message };
+    return {
+      ok: false,
+      ...(isTransientUpstreamError(err) ? { transient: true } : {}),
+      reason: extractErrorMessage(err) || 'refresh failed',
+    };
   }
 
   if (!data?.ok) {
@@ -105,10 +123,15 @@ export async function ensureLogin({
   }
 
   const status = await fetchQQLoginStatus({ httpGet });
+  if (status.transient) {
+    console.warn('[qq-login] 上游服务暂不可达，跳过本次启动登录检查与续期：', status.reason);
+    return { ok: false, source: null, transient: true };
+  }
   if (!status.ok || !status.loggedIn) {
     return { ok: false, source: 'unauthenticated' };
   }
 
+  clearTransientRenewFailure('qq', { db });
   if (status.musicid) {
     db.setPref(MUSICID_PREF, String(status.musicid));
   }
@@ -136,6 +159,10 @@ export async function ensureLogin({
     return { ok: true, source: 'renewed' };
   }
 
+  if (renewed.transient) {
+    console.warn('[qq-login] 上游服务暂不可达，跳过本次续期错误记录：', renewed.reason);
+    return { ok: true, source: 'file', transient: true };
+  }
   recordRenewFailure('qq', renewed.reason, { db, now });
   console.warn('[qq-login] 续期未成功（继续使用当前凭证）：', renewed.reason);
   return { ok: true, source: 'file' };
@@ -152,9 +179,14 @@ export async function runRefreshTick({
   if (!needsRenew({ db, now })) return { ok: false, reason: '未到续期时间' };
 
   const status = await fetchQQLoginStatus({ httpGet });
+  if (status.transient) {
+    log('[qq-login] 巡检：上游服务暂不可达，延后重试 ·', status.reason);
+    return { ok: false, transient: true, reason: status.reason || '上游服务暂不可达' };
+  }
   if (!status.ok || !status.loggedIn) {
     return { ok: false, reason: '未登录' };
   }
+  clearTransientRenewFailure('qq', { db });
   if (status.canRefresh === false) {
     return { ok: false, reason: '凭证不含 refresh_key，不可刷新' };
   }
@@ -166,6 +198,8 @@ export async function runRefreshTick({
   const r = await renewToken({ httpPost, db, now });
   if (r.ok) {
     log(`[qq-login] 巡检：凭证已续期 (musicid=${r.musicid || status.musicid || '?'})`);
+  } else if (r.transient) {
+    log('[qq-login] 巡检：上游服务暂不可达，延后重试 ·', r.reason);
   } else {
     recordRenewFailure('qq', r.reason, { db, now });
     log('[qq-login] 巡检：续期未成功 ·', r.reason);
@@ -174,23 +208,79 @@ export async function runRefreshTick({
 }
 
 let refreshTimer = null;
+let retryTimer = null;
+let refreshGeneration = 0;
 
 export function startAutoRefresh(opts = {}) {
   stopAutoRefresh();
   if (!qqBaseUrl()) return null;
+  const gen = refreshGeneration;
+  const {
+    initialRetry = false,
+    retryDelayMs = DEFAULT_RETRY_DELAY_MS,
+    ...tickOpts
+  } = opts;
+  const delayMs = Number.isFinite(Number(retryDelayMs)) && Number(retryDelayMs) > 0
+    ? Number(retryDelayMs)
+    : DEFAULT_RETRY_DELAY_MS;
+  let transientRetries = 0;
+
+  const scheduleRetry = mode => {
+    if (gen !== refreshGeneration || transientRetries >= MAX_TRANSIENT_RETRIES) return;
+    if (retryTimer) clearTimeout(retryTimer);
+    transientRetries += 1;
+    retryTimer = setTimeout(() => {
+      retryTimer = null;
+      if (gen !== refreshGeneration) return;
+      const run = mode === 'ensure' ? ensureLogin(tickOpts) : runRefreshTick(tickOpts);
+      run
+        .then(res => {
+          if (gen !== refreshGeneration) return;
+          if (res?.transient) {
+            scheduleRetry(mode);
+          } else {
+            transientRetries = 0;
+          }
+        })
+        .catch(err => {
+          console.warn('[qq-login] 短延迟重试异常：', extractErrorMessage(err));
+        });
+    }, delayMs);
+    if (typeof retryTimer.unref === 'function') retryTimer.unref();
+  };
+
   refreshTimer = setInterval(() => {
-    runRefreshTick(opts).catch(err => {
-      console.warn('[qq-login] 巡检异常：', err.message);
-    });
+    if (gen !== refreshGeneration) return;
+    runRefreshTick(tickOpts)
+      .then(res => {
+        if (gen !== refreshGeneration) return;
+        if (res?.transient) {
+          scheduleRetry('tick');
+        } else {
+          transientRetries = 0;
+        }
+      })
+      .catch(err => {
+        console.warn('[qq-login] 巡检异常：', extractErrorMessage(err));
+      });
   }, tickMs());
   if (typeof refreshTimer.unref === 'function') refreshTimer.unref();
+
+  if (initialRetry) {
+    scheduleRetry('ensure');
+  }
   return refreshTimer;
 }
 
 export function stopAutoRefresh() {
+  refreshGeneration += 1;
   if (refreshTimer) {
     clearInterval(refreshTimer);
     refreshTimer = null;
+  }
+  if (retryTimer) {
+    clearTimeout(retryTimer);
+    retryTimer = null;
   }
 }
 

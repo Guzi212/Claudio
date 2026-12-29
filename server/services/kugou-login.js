@@ -10,7 +10,13 @@ import {
   hasDfid,
 } from './kugou-cookie.js';
 import { DEFAULT_KUGOU_API_BASE } from '../kugou-api-base.js';
-import { clearRenewFailure, recordRenewFailure } from './renew-status.js';
+import {
+  clearRenewFailure,
+  clearTransientRenewFailure,
+  extractErrorMessage,
+  isTransientUpstreamError,
+  recordRenewFailure,
+} from './renew-status.js';
 
 const BASE = process.env.KUGOU_API_BASE || DEFAULT_KUGOU_API_BASE;
 
@@ -24,6 +30,9 @@ const TOKEN_PATH = '/login/token';         // 续期 token / t1 / vip_*
 
 export const COOKIE_PREF = 'kugou_cookie';
 export const REFRESHED_AT_PREF = 'kugou_token_refreshed_at';
+
+const MAX_TRANSIENT_RETRIES = 2;
+const DEFAULT_RETRY_DELAY_MS = 15_000;
 
 /**
  * 续期间隔（毫秒）。默认 24h，可用 KUGOU_REFRESH_INTERVAL_HOURS 覆盖。
@@ -68,16 +77,38 @@ async function httpGetFull(url, params = {}) {
  * /login/token 续期；上游文档明确警告「不要频繁调登录接口,不然可能会被风控」，
  * 高频登录正是把手机 / 电脑端挤下线的推手。
  */
-async function isCookieAlive(cookie) {
-  if (!cookie) return false;
+async function probeCookie(cookie, { httpGet = httpGetFull } = {}) {
+  if (!cookie) return 'invalid';
   try {
-    const res = await axiosGet(`${BASE}${STATUS_PATH}`, {
-      params: { cookie: serializeCookie(mergeCookieMap(cookie)) },
-      timeout: 5_000,
-    });
-    return res.data && (res.data.status === 1 || res.data.userid || res.data?.data?.userid);
-  } catch {
-    return false;
+    const params = { cookie: serializeCookie(mergeCookieMap(cookie)) };
+    const res = httpGet === httpGetFull
+      ? await axiosGet(`${BASE}${STATUS_PATH}`, { params, timeout: 5_000 })
+      : await httpGet(`${BASE}${STATUS_PATH}`, params);
+    const body = res?.data ?? res;
+    return body && (body.status === 1 || body.userid || body?.data?.userid)
+      ? 'alive'
+      : 'invalid';
+  } catch (err) {
+    return isTransientUpstreamError(err) ? 'unreachable' : 'invalid';
+  }
+}
+
+async function isCookieAlive(cookie, opts) {
+  return (await probeCookie(cookie, opts)) === 'alive';
+}
+
+async function resolveProbeState(cookie, { isAlive = null, httpGet = httpGetFull } = {}) {
+  if (typeof isAlive !== 'function') {
+    return probeCookie(cookie, { httpGet });
+  }
+  try {
+    const verdict = await isAlive(cookie);
+    if (verdict === 'alive' || verdict === 'invalid' || verdict === 'unreachable') {
+      return verdict;
+    }
+    return verdict ? 'alive' : 'invalid';
+  } catch (err) {
+    return isTransientUpstreamError(err) ? 'unreachable' : 'invalid';
   }
 }
 
@@ -160,7 +191,11 @@ export async function renewToken(cookie, { httpGet = httpGetFull, db = dbApi, no
   try {
     res = await httpGet(`${BASE}${TOKEN_PATH}`, { cookie: serializeCookie(pickIdentity(current)) });
   } catch (err) {
-    return { ok: false, reason: err.message };
+    return {
+      ok: false,
+      transient: isTransientUpstreamError(err),
+      reason: extractErrorMessage(err) || 'renew failed',
+    };
   }
 
   // 上游把续期结果同时放在 body.data 和 Set-Cookie 里，两边都收。
@@ -194,6 +229,8 @@ async function maybeRenew(cookie, { httpGet, db, now }) {
   if (r.ok) {
     const hours = Math.round(refreshIntervalMs() / 3_600_000);
     console.log(`[kugou-login] token 已续期（低频，约每 ${hours}h 一次）`);
+  } else if (r.transient) {
+    console.warn('[kugou-login] 上游服务暂不可达，本次续期延后重试：', r.reason);
   } else {
     recordRenewFailure('kugou', r.reason, { db, now });
   }
@@ -241,34 +278,59 @@ async function printQrHint() {
  * 4) 用户名密码登录
  * 5) 全失败 → 打印 QR 提示
  */
-export async function ensureLogin({ db = dbApi, httpGet = httpGetFull, isAlive = isCookieAlive, hint = printQrHint, now = Date.now() } = {}) {
+export async function ensureLogin({ db = dbApi, httpGet = httpGetFull, isAlive = null, hint = printQrHint, now = Date.now() } = {}) {
   const envCookie = process.env.KUGOU_COOKIE;
-  if (envCookie && await isAlive(envCookie)) {
-    console.log('[kugou-login] OK · 用 .env 里的 KUGOU_COOKIE');
-    const { cookie: envFull } = await ensureDfid(envCookie, { httpGet, db });
-    await maybeRenew(envFull || envCookie, { httpGet, db, now });
-    return { ok: true, source: 'env' };
+  if (envCookie) {
+    const envState = await resolveProbeState(envCookie, { isAlive, httpGet });
+    if (envState === 'alive') {
+      clearTransientRenewFailure('kugou', { db });
+      console.log('[kugou-login] OK · 用 .env 里的 KUGOU_COOKIE');
+      const { cookie: envFull } = await ensureDfid(envCookie, { httpGet, db });
+      const renewed = await maybeRenew(envFull || envCookie, { httpGet, db, now });
+      return { ok: true, source: 'env', ...(renewed?.transient ? { transient: true } : {}) };
+    }
+    if (envState === 'unreachable') {
+      console.warn('[kugou-login] 上游服务暂不可达，跳过本次启动登录检查与续期');
+      return { ok: false, source: null, transient: true };
+    }
+    console.warn('[kugou-login] .env 里的 KUGOU_COOKIE 已失效');
   }
-  if (envCookie) console.warn('[kugou-login] .env 里的 KUGOU_COOKIE 已失效');
 
   const savedCookie = db.getPref(COOKIE_PREF);
-  if (savedCookie && await isAlive(savedCookie)) {
-    console.log('[kugou-login] OK · 用 state.db 里上次保存的 cookie');
-    // 先用带 dfid 的完整身份去续期，避免续期请求本身又被当成新设备
-    const { cookie: savedFull } = await ensureDfid(savedCookie, { httpGet, db });
-    await maybeRenew(savedFull || savedCookie, { httpGet, db, now });
-    return { ok: true, source: 'db' };
+  if (savedCookie) {
+    const savedState = await resolveProbeState(savedCookie, { isAlive, httpGet });
+    if (savedState === 'alive') {
+      clearTransientRenewFailure('kugou', { db });
+      console.log('[kugou-login] OK · 用 state.db 里上次保存的 cookie');
+      // 先用带 dfid 的完整身份去续期，避免续期请求本身又被当成新设备
+      const { cookie: savedFull } = await ensureDfid(savedCookie, { httpGet, db });
+      const renewed = await maybeRenew(savedFull || savedCookie, { httpGet, db, now });
+      return { ok: true, source: 'db', ...(renewed?.transient ? { transient: true } : {}) };
+    }
+    if (savedState === 'unreachable') {
+      console.warn('[kugou-login] 上游服务暂不可达，跳过本次启动登录检查与续期');
+      return { ok: false, source: null, transient: true };
+    }
   }
 
   // cookie 失效时不急着让用户扫码：先试一次续期，续期成功就等于免扫码。
   if (savedCookie && savedCookie.includes('token=')) {
     const renewed = await renewToken(savedCookie, { httpGet, db, now });
-    if (renewed.ok && await isAlive(renewed.cookie)) {
-      console.log('[kugou-login] OK · 旧 cookie 已通过 /login/token 续期（无需扫码）');
-      await ensureDfid(renewed.cookie, { httpGet, db });
-      return { ok: true, source: 'renewed' };
-    }
-    if (!renewed.ok) {
+    if (renewed.ok) {
+      const afterState = await resolveProbeState(renewed.cookie, { isAlive, httpGet });
+      if (afterState === 'alive') {
+        console.log('[kugou-login] OK · 旧 cookie 已通过 /login/token 续期（无需扫码）');
+        await ensureDfid(renewed.cookie, { httpGet, db });
+        return { ok: true, source: 'renewed' };
+      }
+      if (afterState === 'unreachable') {
+        console.warn('[kugou-login] 续期后上游服务暂不可达，稍后重试');
+        return { ok: false, source: null, transient: true };
+      }
+    } else if (renewed.transient) {
+      console.warn('[kugou-login] 上游服务暂不可达，跳过本次续期错误记录：', renewed.reason);
+      return { ok: false, source: null, transient: true };
+    } else {
       recordRenewFailure('kugou', renewed.reason, { db, now });
     }
     console.warn('[kugou-login] 续期未成功：', renewed.reason);
@@ -278,7 +340,7 @@ export async function ensureLogin({ db = dbApi, httpGet = httpGetFull, isAlive =
   const password = process.env.KUGOU_PASSWORD;
   if (username && password) {
     const fresh = await loginByPassword(username, password);
-    if (fresh && await isAlive(fresh)) {
+    if (fresh && (await resolveProbeState(fresh, { isAlive, httpGet })) === 'alive') {
       await adoptFreshCookie(fresh, { httpGet, db, now });
       console.log('[kugou-login] OK · 用用户名密码登录成功，完整 cookie 已保存到 state.db');
       return { ok: true, source: 'fresh' };
@@ -294,15 +356,25 @@ export async function ensureLogin({ db = dbApi, httpGet = httpGetFull, isAlive =
  * 单次巡检：只在「到续期时间」时才联网调 /login/token。
  * 单独导出是为了让单测可以直接驱动，不必依赖真实定时器。
  */
-export async function runRefreshTick({ db = dbApi, httpGet = httpGetFull, isAlive = isCookieAlive, log = console.log, now = Date.now() } = {}) {
+export async function runRefreshTick({ db = dbApi, httpGet = httpGetFull, isAlive = null, log = console.log, now = Date.now() } = {}) {
   const cookie = db.getPref(COOKIE_PREF) || process.env.KUGOU_COOKIE || '';
   if (!cookie) return { ok: false, reason: 'cookie 缺失' };
   if (!needsRenew({ db, now })) return { ok: false, reason: '未到续期时间' };
 
-  const alive = await isAlive(cookie);
+  const probe = await resolveProbeState(cookie, { isAlive, httpGet });
+  if (probe === 'unreachable') {
+    log('[kugou-login] 巡检：上游服务暂不可达，延后重试');
+    return { ok: false, transient: true, reason: '上游服务暂不可达' };
+  }
+  if (probe === 'alive') {
+    clearTransientRenewFailure('kugou', { db });
+  }
+  const alive = probe === 'alive';
   const r = await renewToken(cookie, { httpGet, db, now });
   if (r.ok) {
     log(`[kugou-login] 巡检：token 已续期${alive ? '' : '（续期前已失效）'}`);
+  } else if (r.transient) {
+    log('[kugou-login] 巡检：上游服务暂不可达，延后重试 ·', r.reason);
   } else {
     recordRenewFailure('kugou', r.reason, { db, now });
     log('[kugou-login] 巡检：续期未成功 ·', r.reason);
@@ -311,23 +383,79 @@ export async function runRefreshTick({ db = dbApi, httpGet = httpGetFull, isAliv
 }
 
 let refreshTimer = null;
+let retryTimer = null;
+let refreshGeneration = 0;
 
-/** 挂后台续期定时器（不阻止进程退出）。 */
+/** 挂后台续期定时器（不阻止进程退出），瞬时连接失败时最多短延迟重试 2 次。 */
 export function startAutoRefresh(opts = {}) {
   stopAutoRefresh();
+  const gen = refreshGeneration;
+  const {
+    initialRetry = false,
+    retryDelayMs = DEFAULT_RETRY_DELAY_MS,
+    ...tickOpts
+  } = opts;
+  const delayMs = Number.isFinite(Number(retryDelayMs)) && Number(retryDelayMs) > 0
+    ? Number(retryDelayMs)
+    : DEFAULT_RETRY_DELAY_MS;
+  let transientRetries = 0;
+
+  const scheduleRetry = mode => {
+    if (gen !== refreshGeneration || transientRetries >= MAX_TRANSIENT_RETRIES) return;
+    if (retryTimer) clearTimeout(retryTimer);
+    transientRetries += 1;
+    retryTimer = setTimeout(() => {
+      retryTimer = null;
+      if (gen !== refreshGeneration) return;
+      const run = mode === 'ensure' ? ensureLogin(tickOpts) : runRefreshTick(tickOpts);
+      run
+        .then(res => {
+          if (gen !== refreshGeneration) return;
+          if (res?.transient) {
+            scheduleRetry(mode);
+          } else {
+            transientRetries = 0;
+          }
+        })
+        .catch(err => {
+          console.warn('[kugou-login] 短延迟重试异常：', extractErrorMessage(err));
+        });
+    }, delayMs);
+    if (typeof retryTimer.unref === 'function') retryTimer.unref();
+  };
+
   refreshTimer = setInterval(() => {
-    runRefreshTick(opts).catch(err => {
-      console.warn('[kugou-login] 巡检异常：', err.message);
-    });
+    if (gen !== refreshGeneration) return;
+    runRefreshTick(tickOpts)
+      .then(res => {
+        if (gen !== refreshGeneration) return;
+        if (res?.transient) {
+          scheduleRetry('tick');
+        } else {
+          transientRetries = 0;
+        }
+      })
+      .catch(err => {
+        console.warn('[kugou-login] 巡检异常：', extractErrorMessage(err));
+      });
   }, tickMs());
   if (typeof refreshTimer.unref === 'function') refreshTimer.unref();
+
+  if (initialRetry) {
+    scheduleRetry('ensure');
+  }
   return refreshTimer;
 }
 
 export function stopAutoRefresh() {
+  refreshGeneration += 1;
   if (refreshTimer) {
     clearInterval(refreshTimer);
     refreshTimer = null;
+  }
+  if (retryTimer) {
+    clearTimeout(retryTimer);
+    retryTimer = null;
   }
 }
 

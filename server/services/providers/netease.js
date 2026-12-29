@@ -16,7 +16,12 @@ import {
   sanitizeNeteaseCookie,
 } from '../netease-login.js';
 import { serializeCookie } from '../kugou-cookie.js';
-import { readRenewFailure } from '../renew-status.js';
+import {
+  clearTransientRenewFailure,
+  extractErrorMessage,
+  isTransientUpstreamError,
+  readRenewFailure,
+} from '../renew-status.js';
 
 const SCORE_THRESHOLD = 60;
 
@@ -199,6 +204,8 @@ export class NeteaseProvider extends MusicProvider {
       const acct = inner.account || null;
       const isRealUser = Boolean(profile && (profile.userId || profile.nickname) && !acct?.anonimousUser);
       if (isRealUser) {
+        clearTransientRenewFailure('netease', { db: dbApi });
+        const liveRenewStatus = readRenewFailure('netease', { db: dbApi });
         const userId = profile.userId ?? acct?.id ?? null;
         const nickname = String(profile.nickname || '').trim();
         const account = nickname && userId != null
@@ -210,12 +217,13 @@ export class NeteaseProvider extends MusicProvider {
           ok: true,
           configured: true,
           loggedIn: true,
+          upstreamReachable: true,
           anonymous: false,
           userId,
           account,
           ...(nickname ? { nickname } : {}),
           ...age,
-          ...renewStatus,
+          ...liveRenewStatus,
           detail: `logged in (${nickname || userId}${ageSuffix})`,
         };
       }
@@ -225,6 +233,7 @@ export class NeteaseProvider extends MusicProvider {
           ok: true,
           configured: true,
           loggedIn: false,
+          upstreamReachable: true,
           anonymous: true,
           cookieExpired: true,
           userId: null,
@@ -238,6 +247,7 @@ export class NeteaseProvider extends MusicProvider {
         ok: true,
         configured: true,
         loggedIn: false,
+        upstreamReachable: true,
         anonymous: true,
         userId: null,
         account: null,
@@ -246,15 +256,20 @@ export class NeteaseProvider extends MusicProvider {
         detail: cookie ? 'anonymous cookie ready' : 'online (upstream anonymous)',
       };
     } catch (err) {
+      const transient = isTransientUpstreamError(err);
+      const errMsg = extractErrorMessage(err) || err.message;
       return {
         ok: false,
         configured: true,
         loggedIn: false,
+        upstreamReachable: !transient,
         userId: null,
         account: null,
         ...emptyAge,
         ...renewStatus,
-        detail: err.code === 'ECONNREFUSED' ? 'netease api not running' : err.message,
+        detail: (transient && (err?.code === 'ECONNREFUSED' || /\bECONNREFUSED\b/i.test(errMsg)))
+          ? 'netease api not running'
+          : errMsg,
       };
     }
   }

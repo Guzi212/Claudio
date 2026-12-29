@@ -6,7 +6,13 @@ import 'dotenv/config';
 import { dbApi } from '../db.js';
 import { axiosProxyOptions } from '../outbound-proxy.js';
 import { cookieMapFromSetCookie, serializeCookie } from './kugou-cookie.js';
-import { clearRenewFailure, recordRenewFailure } from './renew-status.js';
+import {
+  clearRenewFailure,
+  clearTransientRenewFailure,
+  extractErrorMessage,
+  isTransientUpstreamError,
+  recordRenewFailure,
+} from './renew-status.js';
 
 const QR_KEY_PATH     = '/login/qr/key';
 const QR_CREATE_PATH  = '/login/qr/create';
@@ -16,6 +22,9 @@ const REFRESH_PATH    = '/login/refresh';
 
 export const COOKIE_PREF = 'netease_cookie';
 export const REFRESHED_AT_PREF = 'netease_token_refreshed_at';
+
+const MAX_TRANSIENT_RETRIES = 2;
+const DEFAULT_RETRY_DELAY_MS = 15_000;
 
 const SET_COOKIE_ATTRS = new Set([
   'max-age',
@@ -130,9 +139,9 @@ async function httpGetFull(url, params = {}) {
 /**
  * 探测 MUSIC_U 登录态是否仍然有效（排除上游匿名账号回退）。
  */
-export async function isCookieAlive(cookie, { httpGet = httpGetFull } = {}) {
+export async function probeCookie(cookie, { httpGet = httpGetFull } = {}) {
   const base = neteaseBaseUrl();
-  if (!base || !cookie || !hasMusicU(cookie)) return false;
+  if (!base || !cookie || !hasMusicU(cookie)) return 'invalid';
   try {
     const clean = serializeCookie(sanitizeNeteaseCookie(cookie));
     const res = await httpGet(`${base}${STATUS_PATH}`, { cookie: clean, _t: Date.now() });
@@ -140,9 +149,30 @@ export async function isCookieAlive(cookie, { httpGet = httpGetFull } = {}) {
     const inner = body?.data || body || {};
     const profile = inner.profile || null;
     const account = inner.account || null;
-    return Boolean(profile && (profile.userId || profile.nickname) && !account?.anonimousUser);
-  } catch {
-    return false;
+    return profile && (profile.userId || profile.nickname) && !account?.anonimousUser
+      ? 'alive'
+      : 'invalid';
+  } catch (err) {
+    return isTransientUpstreamError(err) ? 'unreachable' : 'invalid';
+  }
+}
+
+export async function isCookieAlive(cookie, opts = {}) {
+  return (await probeCookie(cookie, opts)) === 'alive';
+}
+
+async function resolveProbeState(cookie, { isAlive = null, httpGet = httpGetFull } = {}) {
+  if (typeof isAlive !== 'function') {
+    return probeCookie(cookie, { httpGet });
+  }
+  try {
+    const verdict = await isAlive(cookie, { httpGet });
+    if (verdict === 'alive' || verdict === 'invalid' || verdict === 'unreachable') {
+      return verdict;
+    }
+    return verdict ? 'alive' : 'invalid';
+  } catch (err) {
+    return isTransientUpstreamError(err) ? 'unreachable' : 'invalid';
   }
 }
 
@@ -254,7 +284,11 @@ export async function renewToken(cookie, { httpGet = httpGetFull, db = dbApi, no
       _t: now,
     });
   } catch (err) {
-    return { ok: false, reason: err.message };
+    return {
+      ok: false,
+      transient: isTransientUpstreamError(err),
+      reason: extractErrorMessage(err) || 'renew failed',
+    };
   }
 
   const hasCookies = raw != null && typeof raw.cookies === 'object' && ('data' in raw);
@@ -292,6 +326,8 @@ async function maybeRenew(cookie, { httpGet, db, now }) {
   if (r.ok) {
     const hours = Math.round(refreshIntervalMs() / 3_600_000);
     console.log(`[netease-login] 会话已续期（低频，约每 ${hours}h 一次）`);
+  } else if (r.transient) {
+    console.warn('[netease-login] 上游服务暂不可达，本次续期延后重试：', r.reason);
   } else {
     recordRenewFailure('netease', r.reason, { db, now });
   }
@@ -304,7 +340,7 @@ async function maybeRenew(cookie, { httpGet, db, now }) {
 export async function ensureLogin({
   db = dbApi,
   httpGet = httpGetFull,
-  isAlive = isCookieAlive,
+  isAlive = null,
   now = Date.now(),
 } = {}) {
   if (!neteaseBaseUrl()) {
@@ -312,31 +348,54 @@ export async function ensureLogin({
   }
 
   const savedCookie = db.getPref(COOKIE_PREF);
-  if (savedCookie && await isAlive(savedCookie, { httpGet })) {
-    console.log('[netease-login] OK · 已加载 state.db 登录凭证');
-    await maybeRenew(savedCookie, { httpGet, db, now });
-    return { ok: true, source: 'db' };
+  if (savedCookie) {
+    const savedState = await resolveProbeState(savedCookie, { isAlive, httpGet });
+    if (savedState === 'alive') {
+      clearTransientRenewFailure('netease', { db });
+      console.log('[netease-login] OK · 已加载 state.db 登录凭证');
+      const renewed = await maybeRenew(savedCookie, { httpGet, db, now });
+      return { ok: true, source: 'db', ...(renewed?.transient ? { transient: true } : {}) };
+    }
+    if (savedState === 'unreachable') {
+      console.warn('[netease-login] 上游服务暂不可达，跳过本次启动登录检查与续期');
+      return { ok: false, source: null, transient: true };
+    }
   }
 
   if (savedCookie && hasMusicU(savedCookie)) {
     const renewed = await renewToken(savedCookie, { httpGet, db, now });
-    if (renewed.ok && await isAlive(renewed.cookie, { httpGet })) {
-      console.log('[netease-login] OK · 旧 cookie 已通过 /login/refresh 续期');
-      return { ok: true, source: 'renewed' };
-    }
-    if (!renewed.ok) {
+    if (renewed.ok) {
+      const afterState = await resolveProbeState(renewed.cookie, { isAlive, httpGet });
+      if (afterState === 'alive') {
+        console.log('[netease-login] OK · 旧 cookie 已通过 /login/refresh 续期');
+        return { ok: true, source: 'renewed' };
+      }
+      if (afterState === 'unreachable') {
+        console.warn('[netease-login] 续期后上游服务暂不可达，稍后重试');
+        return { ok: false, source: null, transient: true };
+      }
+    } else if (renewed.transient) {
+      console.warn('[netease-login] 上游服务暂不可达，跳过本次续期错误记录：', renewed.reason);
+      return { ok: false, source: null, transient: true };
+    } else {
       recordRenewFailure('netease', renewed.reason, { db, now });
     }
     console.warn('[netease-login] state.db 登录态已失效且续期未成功：', renewed.reason);
   }
 
   const envCookie = String(process.env.NETEASE_COOKIE || '').trim();
-  if (envCookie && await isAlive(envCookie, { httpGet })) {
-    console.log('[netease-login] OK · 使用环境变量 NETEASE_COOKIE');
-    await maybeRenew(envCookie, { httpGet, db, now });
-    return { ok: true, source: 'env' };
-  }
   if (envCookie) {
+    const envState = await resolveProbeState(envCookie, { isAlive, httpGet });
+    if (envState === 'alive') {
+      clearTransientRenewFailure('netease', { db });
+      console.log('[netease-login] OK · 使用环境变量 NETEASE_COOKIE');
+      const renewed = await maybeRenew(envCookie, { httpGet, db, now });
+      return { ok: true, source: 'env', ...(renewed?.transient ? { transient: true } : {}) };
+    }
+    if (envState === 'unreachable') {
+      console.warn('[netease-login] 上游服务暂不可达，跳过环境变量登录态校验');
+      return { ok: false, source: null, transient: true };
+    }
     console.warn('[netease-login] 环境变量 NETEASE_COOKIE 已失效');
   }
 
@@ -346,7 +405,7 @@ export async function ensureLogin({
 export async function runRefreshTick({
   db = dbApi,
   httpGet = httpGetFull,
-  isAlive = isCookieAlive,
+  isAlive = null,
   log = console.log,
   now = Date.now(),
 } = {}) {
@@ -355,10 +414,20 @@ export async function runRefreshTick({
   if (!cookie || !hasMusicU(cookie)) return { ok: false, reason: 'cookie 缺失' };
   if (!needsRenew({ db, now })) return { ok: false, reason: '未到续期时间' };
 
-  const alive = await isAlive(cookie, { httpGet });
+  const probe = await resolveProbeState(cookie, { isAlive, httpGet });
+  if (probe === 'unreachable') {
+    log('[netease-login] 巡检：上游服务暂不可达，延后重试');
+    return { ok: false, transient: true, reason: '上游服务暂不可达' };
+  }
+  if (probe === 'alive') {
+    clearTransientRenewFailure('netease', { db });
+  }
+  const alive = probe === 'alive';
   const r = await renewToken(cookie, { httpGet, db, now });
   if (r.ok) {
     log(`[netease-login] 巡检：会话已续期${alive ? '' : '（续期前已失效）'}`);
+  } else if (r.transient) {
+    log('[netease-login] 巡检：上游服务暂不可达，延后重试 ·', r.reason);
   } else {
     recordRenewFailure('netease', r.reason, { db, now });
     log('[netease-login] 巡检：续期未成功 ·', r.reason);
@@ -367,23 +436,79 @@ export async function runRefreshTick({
 }
 
 let refreshTimer = null;
+let retryTimer = null;
+let refreshGeneration = 0;
 
 export function startAutoRefresh(opts = {}) {
   stopAutoRefresh();
   if (!neteaseBaseUrl()) return null;
+  const gen = refreshGeneration;
+  const {
+    initialRetry = false,
+    retryDelayMs = DEFAULT_RETRY_DELAY_MS,
+    ...tickOpts
+  } = opts;
+  const delayMs = Number.isFinite(Number(retryDelayMs)) && Number(retryDelayMs) > 0
+    ? Number(retryDelayMs)
+    : DEFAULT_RETRY_DELAY_MS;
+  let transientRetries = 0;
+
+  const scheduleRetry = mode => {
+    if (gen !== refreshGeneration || transientRetries >= MAX_TRANSIENT_RETRIES) return;
+    if (retryTimer) clearTimeout(retryTimer);
+    transientRetries += 1;
+    retryTimer = setTimeout(() => {
+      retryTimer = null;
+      if (gen !== refreshGeneration) return;
+      const run = mode === 'ensure' ? ensureLogin(tickOpts) : runRefreshTick(tickOpts);
+      run
+        .then(res => {
+          if (gen !== refreshGeneration) return;
+          if (res?.transient) {
+            scheduleRetry(mode);
+          } else {
+            transientRetries = 0;
+          }
+        })
+        .catch(err => {
+          console.warn('[netease-login] 短延迟重试异常：', extractErrorMessage(err));
+        });
+    }, delayMs);
+    if (typeof retryTimer.unref === 'function') retryTimer.unref();
+  };
+
   refreshTimer = setInterval(() => {
-    runRefreshTick(opts).catch(err => {
-      console.warn('[netease-login] 巡检异常：', err.message);
-    });
+    if (gen !== refreshGeneration) return;
+    runRefreshTick(tickOpts)
+      .then(res => {
+        if (gen !== refreshGeneration) return;
+        if (res?.transient) {
+          scheduleRetry('tick');
+        } else {
+          transientRetries = 0;
+        }
+      })
+      .catch(err => {
+        console.warn('[netease-login] 巡检异常：', extractErrorMessage(err));
+      });
   }, tickMs());
   if (typeof refreshTimer.unref === 'function') refreshTimer.unref();
+
+  if (initialRetry) {
+    scheduleRetry('ensure');
+  }
   return refreshTimer;
 }
 
 export function stopAutoRefresh() {
+  refreshGeneration += 1;
   if (refreshTimer) {
     clearInterval(refreshTimer);
     refreshTimer = null;
+  }
+  if (retryTimer) {
+    clearTimeout(retryTimer);
+    retryTimer = null;
   }
 }
 
@@ -395,6 +520,8 @@ export default {
   parseNeteaseCookie,
   sanitizeNeteaseCookie,
   hasMusicU,
+  probeCookie,
+  isCookieAlive,
   startQrLogin,
   checkQrLogin,
   renewToken,
