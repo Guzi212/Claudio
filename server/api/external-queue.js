@@ -73,6 +73,7 @@ export function mountExternalQueueRoutes(app, deps = {}) {
   const broadcast = typeof deps.broadcast === 'function' ? deps.broadcast : () => {};
   const sendToClient = typeof deps.sendToClient === 'function' ? deps.sendToClient : () => 0;
   const synthesize = deps.synthesize || defaultSynthesize;
+  const onRuntimeChange = typeof deps.onRuntimeChange === 'function' ? deps.onRuntimeChange : () => {};
 
   app.post('/api/queue/external', async (req, res) => {
     const body = req.body || {};
@@ -300,6 +301,8 @@ export function mountExternalQueueRoutes(app, deps = {}) {
           runtime.queueOffset = 0;
           runtime.index = 0;
           runtime.paused = false;
+          runtime.currentTime = 0;
+          runtime.duration = 0;
           markQueueSource(runtime, 'bot');
         } else {
           const prevLen = Array.isArray(runtime.queue) ? runtime.queue.length : 0;
@@ -309,6 +312,8 @@ export function mountExternalQueueRoutes(app, deps = {}) {
           if (wasEmpty) {
             runtime.index = 0;
             runtime.paused = false;
+            runtime.currentTime = 0;
+            runtime.duration = 0;
             markQueueSource(runtime, 'bot');
           } else if (wasFinished) {
             runtime.index = prevLen;
@@ -344,6 +349,7 @@ export function mountExternalQueueRoutes(app, deps = {}) {
         }
         // 缺省、null、空字符串都不是调音量。这个接口不写 prefs。
         if (keepSavedVolume) runtime.volume = savedVolume;
+        onRuntimeChange();
         broadcast({
           type: 'external-queue',
           mode,

@@ -12,6 +12,7 @@ export function mountChatRoute(app, deps = {}) {
     ? deps.getRuntime
     : () => deps.runtime;
   const rememberVolume = typeof deps.rememberVolume === 'function' ? deps.rememberVolume : () => {};
+  const onRuntimeChange = typeof deps.onRuntimeChange === 'function' ? deps.onRuntimeChange : () => {};
 
   app.post('/api/chat', async (req, res) => {
     const message = String(req.body?.message || '').trim();
@@ -45,6 +46,7 @@ export function mountChatRoute(app, deps = {}) {
         try { rememberVolume(result.volume, { force: true }); } catch { /* 音量记失败不影响这次控制 */ }
       }
       db.addMessage('assistant', `(control: ${intent.command}) ${result.say}`);
+      onRuntimeChange();
       broadcast({ type: 'state', runtime });
       res.json({
         say: result.say,

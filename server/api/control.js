@@ -22,6 +22,7 @@ export function mountControlRoute(app, deps = {}) {
     ? deps.getRuntime
     : () => deps.runtime;
   const rememberVolume = typeof deps.rememberVolume === 'function' ? deps.rememberVolume : () => {};
+  const onRuntimeChange = typeof deps.onRuntimeChange === 'function' ? deps.onRuntimeChange : () => {};
 
   app.post('/api/control', (req, res) => {
     const body = req.body || {};
@@ -114,6 +115,7 @@ export function mountControlRoute(app, deps = {}) {
         else db.setPref?.(SCENE_PREF_KEY, JSON.stringify(result.scene));
       } catch { /* 场景落盘失败不影响控制 */ }
     }
+    onRuntimeChange();
     broadcast({ type: 'state', runtime });
     res.json(result);
   });
