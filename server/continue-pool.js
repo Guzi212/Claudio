@@ -732,14 +732,15 @@ export function removeTrackFromContinuePool(runtime, track = {}, { db = null } =
     return false;
   };
 
-  let cursor = Number.isInteger(current.cursor) ? current.cursor : 0;
+  const originalCursor = Number.isInteger(current.cursor) ? current.cursor : 0;
+  let removedBeforeCursor = 0;
   let removed = 0;
   const nextTracks = [];
   for (let i = 0; i < current.tracks.length; i += 1) {
     const item = current.tracks[i];
     if (matches(item)) {
       removed += 1;
-      if (i < cursor) cursor -= 1;
+      if (i < originalCursor) removedBeforeCursor += 1;
       continue;
     }
     nextTracks.push(item);
@@ -750,7 +751,7 @@ export function removeTrackFromContinuePool(runtime, track = {}, { db = null } =
   if (!nextTracks.length) {
     runtime.continuePool = null;
   } else {
-    cursor = Math.max(0, Math.min(cursor, nextTracks.length));
+    let cursor = Math.max(0, Math.min(originalCursor - removedBeforeCursor, nextTracks.length));
     if (current.loop && cursor === nextTracks.length) cursor = 0;
     runtime.continuePool = { ...current, tracks: nextTracks, cursor };
   }

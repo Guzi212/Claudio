@@ -605,4 +605,104 @@ describe('点踩剔除续播池与防首尾连放', () => {
     });
     expect(s.events).toHaveLength(0);
   });
+
+  it('非循环池一次移除游标前的多个版本后持久化游标归零，续播仍能接上剩余曲目 B', () => {
+    const prefs = new Map();
+    const db = {
+      getPref: key => prefs.get(key) ?? null,
+      setPref: (key, val) => prefs.set(key, String(val)),
+      delPref: key => prefs.delete(key),
+    };
+    const runtime = {
+      queue: [{ title: '尾曲', artist: 'T', kugouId: 'tail-1' }],
+      index: 0,
+      queueOffset: 0,
+      paused: true,
+      trackEnded: true,
+      continuePool: {
+        name: '非循环池',
+        source: 'test',
+        shuffle: false,
+        loop: false,
+        batchSize: 2,
+        cursor: 2,
+        setAt: '2026-12-29T00:00:00.000Z',
+        lastContinuedAt: null,
+        continuedCount: 0,
+        tracks: [
+          { title: 'Weightless', artist: 'Marconi Union', kugouId: 'x-1' },
+          { title: 'Weightless', artist: 'Marconi Union', kugouId: 'x-2' },
+          { title: 'B', artist: 'Artist B', kugouId: 'id-b' },
+        ],
+      },
+    };
+    const res = removeTrackFromContinuePool(runtime, {
+      kugouId: 'x-2',
+      title: 'Weightless',
+      artist: 'Marconi Union',
+    }, { db });
+    expect(res.removed).toBe(2);
+    expect(runtime.continuePool.tracks.map(t => t.kugouId)).toEqual(['id-b']);
+    expect(runtime.continuePool.cursor).toBe(0);
+    expect(res.continuePool.active).toBe(true);
+
+    const persisted = readContinuePool(db);
+    expect(persisted.tracks.map(t => t.kugouId)).toEqual(['id-b']);
+    expect(persisted.cursor).toBe(0);
+
+    const restarted = {
+      queue: [{ title: '尾曲', artist: 'T', kugouId: 'tail-1' }],
+      index: 0,
+      queueOffset: 0,
+      paused: true,
+      trackEnded: true,
+      continuePool: persisted,
+    };
+    expect(continueFromPool(restarted, { db })).toBe(true);
+    expect(restarted.queue[restarted.index].kugouId).toBe('id-b');
+  });
+
+  it('循环池一次移除游标前的多个版本后游标按原下标扣减，下一首仍为 B', () => {
+    const prefs = new Map();
+    const db = {
+      getPref: key => prefs.get(key) ?? null,
+      setPref: (key, val) => prefs.set(key, String(val)),
+      delPref: key => prefs.delete(key),
+    };
+    const runtime = {
+      queue: [{ title: '尾曲', artist: 'T', kugouId: 'tail-1' }],
+      index: 0,
+      queueOffset: 0,
+      paused: true,
+      trackEnded: true,
+      continuePool: {
+        name: '循环池',
+        source: 'test',
+        shuffle: false,
+        loop: true,
+        batchSize: 1,
+        cursor: 3,
+        setAt: '2026-12-29T00:00:00.000Z',
+        lastContinuedAt: null,
+        continuedCount: 0,
+        tracks: [
+          { title: 'A', artist: 'Artist A', kugouId: 'id-a' },
+          { title: 'Weightless', artist: 'Marconi Union', kugouId: 'x-1' },
+          { title: 'Weightless', artist: 'Marconi Union', kugouId: 'x-2' },
+          { title: 'B', artist: 'Artist B', kugouId: 'id-b' },
+          { title: 'C', artist: 'Artist C', kugouId: 'id-c' },
+        ],
+      },
+    };
+    const res = removeTrackFromContinuePool(runtime, {
+      kugouId: 'x-2',
+      title: 'Weightless',
+      artist: 'Marconi Union',
+    }, { db });
+    expect(res.removed).toBe(2);
+    expect(runtime.continuePool.tracks.map(t => t.title)).toEqual(['A', 'B', 'C']);
+    expect(runtime.continuePool.cursor).toBe(1);
+    expect(continueFromPool(runtime, { db })).toBe(true);
+    expect(runtime.queue[runtime.index].title).toBe('B');
+  });
 });
