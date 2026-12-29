@@ -3,23 +3,32 @@ import { mountContinuePoolRoutes } from '../server/api/continue-pool.js';
 import { mountRuntimeRoutes } from '../server/api/runtime.js';
 import { mountExternalQueueRoutes } from '../server/api/external-queue.js';
 import { mountControlRoute } from '../server/api/control.js';
+import { mountPlaysRoutes } from '../server/api/plays.js';
+import { mountMemoryRoutes } from '../server/api/memory.js';
 import { applyControl, applyProgress, queueFinished } from '../server/playback-control.js';
 import { hasActiveExternalQueue } from '../server/queue-source.js';
-import { CONTINUE_POOL_KEY, readContinuePool } from '../server/continue-pool.js';
+import { CONTINUE_POOL_KEY, continueFromPool, readContinuePool, removeTrackFromContinuePool } from '../server/continue-pool.js';
 import { dbApi } from '../server/db.js';
 import { isOwnEcho, planRuntimeSync } from '../pwa/runtime-sync.js';
 
 function setup(overrides = {}) {
   const routes = {};
   const app = { routes };
-  for (const method of ['get', 'put', 'post', 'delete']) {
+  for (const method of ['get', 'put', 'post', 'patch', 'delete']) {
     app[method] = (path, handler) => { routes[`${method.toUpperCase()} ${path}`] = handler; };
   }
   const prefs = new Map();
   const db = overrides.db || {
     getPref: key => prefs.get(key) ?? null,
     setPref: (key, value) => prefs.set(key, String(value)),
-    delPref: key => prefs.delete(key), addPlay: vi.fn(),
+    delPref: key => prefs.delete(key),
+    addPlay: vi.fn(),
+    addFeedback: vi.fn(() => 1),
+    startPlaybackSession: vi.fn(() => 1),
+    finishPlaybackSession: vi.fn(() => null),
+    recentPlays: vi.fn(() => []),
+    recentFeedback: vi.fn(() => []),
+    recentPlaybackSessions: vi.fn(() => []),
   };
   const runtime = overrides.runtime || {
     queue: [{ title: '主持人选歌', artist: 'A', kugouId: 'original' }],
@@ -41,6 +50,8 @@ function setup(overrides = {}) {
   mountRuntimeRoutes(app, { ...deps, statusOptions: () => ({ brain: overrides.brain || 'external', listeners: 1 }) });
   mountExternalQueueRoutes(app, deps);
   mountControlRoute(app, deps);
+  mountPlaysRoutes(app, deps);
+  mountMemoryRoutes(app, deps);
   async function call(path, body = {}) {
     const res = {
       statusCode: 200,
@@ -477,5 +488,121 @@ describe('续播池持久化', () => {
     for (const value of ['{', '{}', '{"tracks":[]}', '{"tracks":[{}],"cursor":0,"batchSize":5}']) {
       expect(readContinuePool({ getPref: () => value })).toBeNull();
     }
+  });
+});
+
+describe('点踩剔除续播池与防首尾连放', () => {
+  it('continueFromPool 循环洗牌绕回时避开刚播完的队尾同曲首尾连放', () => {
+    const tail = { title: 'A', artist: 'X', kugouId: 'id-a' };
+    const other = { title: 'B', artist: 'Y', kugouId: 'id-b' };
+    const runtime = {
+      queue: [tail],
+      index: 0,
+      queueOffset: 0,
+      paused: true,
+      trackEnded: true,
+      continuePool: {
+        name: '循环池',
+        source: 'test',
+        shuffle: true,
+        loop: true,
+        batchSize: 1,
+        cursor: 2,
+        setAt: '2026-12-29T00:00:00.000Z',
+        lastContinuedAt: null,
+        continuedCount: 0,
+        tracks: [other, tail],
+      },
+    };
+    // seq=[0] 会把 [other, tail] 洗成 [tail, other]，avoidImmediateRepeat 须换回 other 避免首尾连放。
+    const seq = [0];
+    let pos = 0;
+    const ok = continueFromPool(runtime, {
+      db: { setPref() {}, delPref() {} },
+      random: () => seq[pos++ % seq.length],
+    });
+    expect(ok).toBe(true);
+    expect(runtime.queue[1].kugouId).toBe('id-b');
+  });
+
+  it('removeTrackFromContinuePool 支持按 id 与歌名+歌手剔除、校正 cursor、清空置 null 并落盘', () => {
+    const prefs = new Map();
+    const db = {
+      getPref: key => prefs.get(key) ?? null,
+      setPref: (key, val) => prefs.set(key, String(val)),
+      delPref: key => prefs.delete(key),
+    };
+    const runtime = {
+      continuePool: {
+        name: '测试池',
+        source: 'test',
+        shuffle: false,
+        loop: true,
+        batchSize: 2,
+        cursor: 2,
+        setAt: '2026-12-29T00:00:00.000Z',
+        lastContinuedAt: null,
+        continuedCount: 0,
+        tracks: [
+          { title: 'Weightless', artist: 'Marconi Union', kugouId: 'wl-1' },
+          { title: 'Keep Me', artist: 'Artist A', kugouId: 'km-1' },
+          { title: 'weightless', artist: 'marconi union', kugouId: 'wl-2' },
+        ],
+      },
+    };
+    const res1 = removeTrackFromContinuePool(runtime, { kugouId: 'wl-1', title: 'Weightless', artist: 'Marconi Union' }, { db });
+    expect(res1.removed).toBe(2);
+    expect(runtime.continuePool.tracks.map(t => t.kugouId)).toEqual(['km-1']);
+    expect(runtime.continuePool.cursor).toBe(0);
+    expect(readContinuePool(db).tracks.map(t => t.kugouId)).toEqual(['km-1']);
+
+    const res2 = removeTrackFromContinuePool(runtime, { kugouId: 'km-1' }, { db });
+    expect(res2.removed).toBe(1);
+    expect(runtime.continuePool).toBeNull();
+    expect(readContinuePool(db)).toBeNull();
+  });
+
+  it('POST /api/feedback (dislike) 与 POST /api/memory/telemetry (dislike) 自动从续播池移除并广播', async () => {
+    const s = setup();
+    await s.set({
+      tracks: [
+        { title: 'Weightless', artist: 'Marconi Union' },
+        { title: 'Solari', artist: '坂本龍一' },
+        { title: 'Aqua', artist: '坂本龍一' },
+      ],
+      batchSize: 2,
+    });
+    s.events.length = 0;
+
+    const fbRes = await s.call('POST /api/feedback', {
+      kind: 'dislike',
+      kugouId: 'hash-Weightless',
+      title: 'Weightless',
+      artist: 'Marconi Union',
+    });
+    expect(fbRes.statusCode).toBe(200);
+    expect(s.runtime.continuePool.tracks.map(t => t.title)).toEqual(['Solari', 'Aqua']);
+    expect(s.events.at(-1)).toMatchObject({ type: 'continue-pool', continuePool: { size: 2 } });
+
+    s.events.length = 0;
+    const telRes = await s.call('POST /api/memory/telemetry', {
+      event: 'dislike',
+      kugouId: 'hash-Solari',
+      title: 'Solari',
+      artist: '坂本龍一',
+    });
+    expect(telRes.statusCode).toBe(200);
+    expect(s.runtime.continuePool.tracks.map(t => t.title)).toEqual(['Aqua']);
+    expect(s.events.at(-1)).toMatchObject({ type: 'continue-pool', continuePool: { size: 1 } });
+
+    // 重复 dislike 幂等，不再重复广播
+    s.events.length = 0;
+    await s.call('POST /api/feedback', {
+      kind: 'dislike',
+      kugouId: 'hash-Solari',
+      title: 'Solari',
+      artist: '坂本龍一',
+    });
+    expect(s.events).toHaveLength(0);
   });
 });

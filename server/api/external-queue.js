@@ -3,7 +3,7 @@
 import { dbApi as defaultDb } from '../db.js';
 import { resolveTrack as defaultResolveTrack, normalizeProviderName } from '../services/music.js';
 import { writeTracksToPlaylist as defaultWriteTracks } from '../services/kugou-playlist-write.js';
-import { markQueueSource } from '../queue-source.js';
+import { markQueueSource, queueFinished } from '../queue-source.js';
 import { synthesize as defaultSynthesize } from '../tts.js';
 import { mojibakeField, mojibakeError, COVER_MISSING_WARNING } from '../utf8-guard.js';
 import { normalizeClientDelivery } from '../client-inbox.js';
@@ -302,15 +302,26 @@ export function mountExternalQueueRoutes(app, deps = {}) {
           runtime.paused = false;
           markQueueSource(runtime, 'bot');
         } else {
-          const wasEmpty = !Array.isArray(runtime.queue) || runtime.queue.length === 0;
+          const prevLen = Array.isArray(runtime.queue) ? runtime.queue.length : 0;
+          const wasEmpty = prevLen === 0;
+          const wasFinished = !wasEmpty && queueFinished(runtime);
           runtime.queue = [...(runtime.queue || []), ...queueItems];
           if (wasEmpty) {
             runtime.index = 0;
             runtime.paused = false;
             markQueueSource(runtime, 'bot');
+          } else if (wasFinished) {
+            runtime.index = prevLen;
+            runtime.paused = false;
+            runtime.trackEnded = false;
+            runtime.currentTime = 0;
+            runtime.duration = 0;
+            markQueueSource(runtime, 'bot');
+          } else if (runtime.paused === true) {
+            runtime.paused = false;
+            runtime.queueSource = 'bot';
           } else {
             // 接到正在播的队列后面：来源改成 bot，避免开机/定时任务把还没放的歌清掉。
-            // 当前这首如果已经结束，保留 trackEnded，后面的新歌仍然算没放完。
             runtime.queueSource = 'bot';
           }
         }

@@ -691,25 +691,99 @@ export function continuePoolView(runtime, { tracks = false } = {}) {
   return view;
 }
 
+function avoidImmediateRepeat(tracks, prevTrack) {
+  if (!Array.isArray(tracks) || tracks.length <= 1 || !prevTrack) return;
+  const prevKey = continueTrackKey(prevTrack);
+  if (!prevKey || continueTrackKey(tracks[0]) !== prevKey) return;
+  const swapIdx = tracks.findIndex((track, idx) => idx > 0 && continueTrackKey(track) !== prevKey);
+  if (swapIdx > 0) {
+    [tracks[0], tracks[swapIdx]] = [tracks[swapIdx], tracks[0]];
+  }
+}
+
+function normalizeMatchText(value) {
+  return String(value ?? '').trim().toLowerCase();
+}
+
+export function removeTrackFromContinuePool(runtime, track = {}, { db = null } = {}) {
+  const current = runtime?.continuePool;
+  if (!current || !Array.isArray(current.tracks) || !current.tracks.length) {
+    return { removed: 0, continuePool: continuePoolView(runtime) };
+  }
+  const targetId = String(track?.kugouId || track?.id || '').trim();
+  const targetTitle = normalizeMatchText(track?.title);
+  const targetArtist = normalizeMatchText(track?.artist);
+  if (!targetId && !targetTitle) {
+    return { removed: 0, continuePool: continuePoolView(runtime) };
+  }
+
+  const matches = item => {
+    if (!item || typeof item !== 'object') return false;
+    const itemId = String(item.kugouId || item.id || '').trim();
+    if (targetId && itemId && itemId === targetId) return true;
+    if (targetTitle) {
+      const itemTitle = normalizeMatchText(item.title);
+      if (itemTitle && itemTitle === targetTitle) {
+        if (!targetArtist) return true;
+        const itemArtist = normalizeMatchText(item.artist);
+        if (itemArtist && itemArtist === targetArtist) return true;
+      }
+    }
+    return false;
+  };
+
+  let cursor = Number.isInteger(current.cursor) ? current.cursor : 0;
+  let removed = 0;
+  const nextTracks = [];
+  for (let i = 0; i < current.tracks.length; i += 1) {
+    const item = current.tracks[i];
+    if (matches(item)) {
+      removed += 1;
+      if (i < cursor) cursor -= 1;
+      continue;
+    }
+    nextTracks.push(item);
+  }
+  if (removed === 0) {
+    return { removed: 0, continuePool: continuePoolView(runtime) };
+  }
+  if (!nextTracks.length) {
+    runtime.continuePool = null;
+  } else {
+    cursor = Math.max(0, Math.min(cursor, nextTracks.length));
+    if (current.loop && cursor === nextTracks.length) cursor = 0;
+    runtime.continuePool = { ...current, tracks: nextTracks, cursor };
+  }
+  saveContinuePool(db, runtime.continuePool);
+  return { removed, continuePool: continuePoolView(runtime) };
+}
+
 export function continueFromPool(runtime, { db, random = Math.random } = {}) {
   const current = runtime.continuePool;
   if (!continuePoolView(runtime)?.active) return false;
   // 先落盘，再同步切换 runtime；并发结束请求之间没有 await 窗口。
   const pool = { ...current, tracks: [...current.tracks] };
+  const prevTailTrack = runtime.queue?.[runtime.queue.length - 1] || null;
   const items = [];
   const queuedAt = new Date().toISOString();
   while (items.length < pool.batchSize) {
     if (pool.cursor >= pool.tracks.length) {
       if (!pool.loop) break;
       pool.cursor = 0;
-      if (pool.shuffle) shuffleTracks(pool.tracks, random);
+      if (pool.shuffle) {
+        shuffleTracks(pool.tracks, random);
+        avoidImmediateRepeat(pool.tracks, items.length ? items[items.length - 1] : prevTailTrack);
+      }
     }
     items.push({ ...pool.tracks[pool.cursor++], audioUrl: null, source: 'continue-pool', queuedAt });
   }
   // cursor 始终指向下一首；整轮用完时立即准备下一轮。
   if (pool.loop && pool.cursor === pool.tracks.length) {
     pool.cursor = 0;
-    if (pool.shuffle) shuffleTracks(pool.tracks, random);
+    if (pool.shuffle) {
+      shuffleTracks(pool.tracks, random);
+      avoidImmediateRepeat(pool.tracks, items[items.length - 1] || prevTailTrack);
+    }
   }
   pool.lastContinuedAt = queuedAt;
   pool.continuedCount += items.length;

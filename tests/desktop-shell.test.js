@@ -307,10 +307,11 @@ describe('desktop theme icons', () => {
     expect(main).toContain("ipcMain.handle('desktop:set-theme-icon'");
     expect(preload).toContain("setThemeIcon: theme => ipcRenderer.invoke('desktop:set-theme-icon', theme)");
   });
-  it('desktop/main.cjs 防护 ELECTRON_RUN_AS_NODE、统一窗口显式唤醒并容错托盘初始化', () => {
+  it('desktop/main.cjs 防护 ELECTRON_RUN_AS_NODE、禁用后台节流、统一窗口显式唤醒并容错托盘初始化', () => {
     const main = fs.readFileSync(path.resolve('desktop/main.cjs'), 'utf8');
     expect(main).toContain('if (!app)');
     expect(main).toContain('ELECTRON_RUN_AS_NODE');
+    expect(main).toContain('backgroundThrottling: false');
     expect(main).toContain('function showMainWindow(');
     expect(main).toContain('mainWindow.moveTop()');
     expect(main).toContain("mainWindow.webContents.once('did-finish-load'");

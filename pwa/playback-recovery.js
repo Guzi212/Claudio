@@ -32,7 +32,11 @@ export function peekCachedTrackSrc(track, {
   }
   const url = typeof track.audioUrl === 'string' ? track.audioUrl.trim() : '';
   if (!url) return null;
-  const fetchedAt = Number(track._audioFetchedAt);
+  let fetchedAt = Number.isFinite(Number(track._audioFetchedAt)) ? Number(track._audioFetchedAt) : NaN;
+  if (!Number.isFinite(fetchedAt) && resolvableId(track) && typeof track.queuedAt === 'string' && track.queuedAt.trim()) {
+    const parsed = Date.parse(track.queuedAt);
+    if (Number.isFinite(parsed)) fetchedAt = parsed;
+  }
   if (Number.isFinite(fetchedAt) && now - fetchedAt > ttlMs) return null;
   return { url, quality: track.audioQuality || null };
 }
@@ -177,8 +181,10 @@ export function resolveBootProgress({
 // 队尾上报 /api/runtime/state 后的客户端兜底决策：
 // - 网络失败/无响应 → 重试；
 // - 服务端已续播但本端尚未切到新位置 → 回拉 /api/now（兜底 WS 瞬断漏广播）；
-// - 返回 stale → 回拉 /api/now 对齐服务端状态。
-export function shouldFallbackSyncAfterEndReport(response, localPos = {}) {
+// - 返回 stale 且服务端仍停在同一绝对位置 → 视为瞬态拒绝并重试；
+// - 返回 stale 且服务端已推进/换曲 → 回拉 /api/now 对齐服务端状态。
+export function shouldFallbackSyncAfterEndReport(response, localPos = {}, { continuePoolActive = false } = {}) {
+  void continuePoolActive;
   if (!response || response.ok === false) {
     return { retry: true, sync: false };
   }
@@ -191,9 +197,44 @@ export function shouldFallbackSyncAfterEndReport(response, localPos = {}) {
     return { retry: false, sync: localAbs !== targetIndex + targetOffset };
   }
   if (response.stale === true) {
+    const targetIndex = Number.isFinite(response.index) ? response.index : 0;
+    const targetOffset = Number.isFinite(response.queueOffset) ? response.queueOffset : 0;
+    if (localAbs === targetIndex + targetOffset) {
+      return { retry: true, sync: false };
+    }
     return { retry: false, sync: true };
   }
   return { retry: false, sync: false };
+}
+
+// WS 刚连上尚未收到本次 identify 后的权威 leader 广播前，忽略服务端占位 anon-* 身份，
+// 避免桌面端重连瞬间误判为 follower 而静音暂停并丢弃队尾续播。
+export function shouldIgnorePendingAnonLeader(leader, { awaitingIdentify = false } = {}) {
+  if (!awaitingIdentify || !leader || typeof leader !== 'object') return false;
+  return /^anon-\d+$/.test(String(leader.clientId || ''));
+}
+
+// 重连回拉 /api/now 时若无 pendingEndReport，但本地桌面端 <audio> 已自然结束在同一个队尾曲目上且续播池活跃，
+// 主动补报队尾结束以触发续播。
+export function shouldRecoverEndedTailOnSync({
+  standalone = false,
+  isFollower = false,
+  continuePoolActive = false,
+  audioEnded = false,
+  audioBound = false,
+  prevAbsoluteIndex = -1,
+  prevTrackKey = '',
+  remote = null,
+} = {}, trackKeyFn = defaultTrackKey) {
+  if (standalone || isFollower || !continuePoolActive || !audioEnded || !audioBound) return false;
+  if (!prevTrackKey || !remote || !Array.isArray(remote.queue) || !remote.queue.length) return false;
+  const rawIdx = Number.isFinite(remote.index) ? remote.index : 0;
+  const remoteIdx = Math.max(0, Math.min(rawIdx, remote.queue.length - 1));
+  if (remoteIdx !== remote.queue.length - 1) return false;
+  const remoteAbs = remoteIdx + (remote.queueOffset || 0);
+  if (remoteAbs !== prevAbsoluteIndex) return false;
+  const key = trackKeyFn(remote.queue[remoteIdx]);
+  return Boolean(key) && key === prevTrackKey;
 }
 
 // WS 重连后核对是否有未送达的队尾结束上报：服务端仍停在同一首队尾曲目时补报一次。

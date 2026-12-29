@@ -13,7 +13,9 @@ import {
   resolveBootProgress,
   shouldFallbackSyncAfterEndReport,
   shouldFlushPendingEnd,
+  shouldIgnorePendingAnonLeader,
   shouldPrefetchNextTrack,
+  shouldRecoverEndedTailOnSync,
   shouldSkipEndedPauseSync,
   trimStandaloneQueue,
 } from '../playback-recovery.js';
@@ -318,6 +320,7 @@ const refreshedTrackTokens = new Set();
 const prefetchInFlight = new Map();
 let pendingEndReport = null;
 let activeEndReportKey = '';
+let activeEndReportPromise = null;
 let endFallbackTimer = null;
 let standaloneQueueGeneration = 0;
 let standaloneContinueInFlight = null;
@@ -460,54 +463,74 @@ function reportProgress(force = false) {
 
 // 把服务端的真实位置推回前端的镜像状态（避免 server / client 两边索引漂移）。
 // clientId 会跟着广播回来；这份页面看到自己的 origin 就不再改播放。
-function syncToServer(index, { paused = false, ended = false } = {}) {
+function syncToServer(index, { paused = false, ended = false, timeoutMs = 10_000 } = {}) {
   if (state.standalone || state.isFollower) return Promise.resolve(null);
+  const controller = typeof AbortController === 'function' ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
   return fetch('/api/runtime/state', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ index, queueOffset: state.offset, paused, ended, clientId: getClientId() }),
-  }).then(res => res.ok ? res.json() : null).catch(() => null);
+    ...(controller ? { signal: controller.signal } : {}),
+  })
+    .then(res => (res.ok ? res.json() : null))
+    .catch(() => null)
+    .finally(() => {
+      if (timer) clearTimeout(timer);
+    });
 }
 
-// 队尾结束上报：带去重、最多 2 次退避重试，以及 WS 漏广播时的 HTTP 回拉兜底。
-async function reportQueueEnd({ index = state.index, offset = state.offset, track = state.queue[index] } = {}) {
-  if (state.standalone || state.isFollower || !state.queue.length) return false;
+// 队尾结束上报：带同请求复用、最多 2 次退避重试（含同位置瞬态 stale），以及 WS 漏广播时的 HTTP 回拉兜底。
+function reportQueueEnd({ index = state.index, offset = state.offset, track = state.queue[index] } = {}) {
+  if (state.standalone || state.isFollower || !state.queue.length) return Promise.resolve(false);
   const absoluteIndex = index + offset;
   const key = trackKey(track);
   const reportKey = `${absoluteIndex}:${key}`;
-  if (activeEndReportKey === reportKey) return false;
+  if (activeEndReportKey === reportKey && activeEndReportPromise) return activeEndReportPromise;
   activeEndReportKey = reportKey;
-  try {
-    for (let attempt = 0; attempt < 3; attempt += 1) {
-      if (state.standalone || state.isFollower) return false;
-      if (state.index + state.offset !== absoluteIndex || trackKey(state.queue[state.index]) !== key) {
-        pendingEndReport = null;
-        return false;
-      }
-      const res = await syncToServer(state.index, { paused: true, ended: true });
-      const decision = shouldFallbackSyncAfterEndReport(res, { index: state.index, offset: state.offset });
-      if (!decision.retry) {
-        pendingEndReport = null;
-        if (decision.sync) {
-          clearEndFallbackTimer();
-          endFallbackTimer = setTimeout(() => {
-            endFallbackTimer = null;
-            if (!state.standalone && !state.isFollower && state.index + state.offset === absoluteIndex) {
-              syncFromServer({ silent: true, keepOverlay: true });
-            }
-          }, 400);
+  pendingEndReport = { absoluteIndex, trackKey: key };
+  const task = (async () => {
+    try {
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        if (state.standalone || state.isFollower) return false;
+        if (state.index + state.offset !== absoluteIndex || trackKey(state.queue[state.index]) !== key) {
+          pendingEndReport = null;
+          return false;
         }
-        return Boolean(res?.continued);
+        const res = await syncToServer(state.index, { paused: true, ended: true });
+        const decision = shouldFallbackSyncAfterEndReport(
+          res,
+          { index: state.index, offset: state.offset },
+          { continuePoolActive: state.continuePoolActive },
+        );
+        if (!decision.retry) {
+          pendingEndReport = null;
+          if (decision.sync) {
+            clearEndFallbackTimer();
+            endFallbackTimer = setTimeout(() => {
+              endFallbackTimer = null;
+              if (!state.standalone && !state.isFollower && state.index + state.offset === absoluteIndex) {
+                syncFromServer({ silent: true, keepOverlay: true });
+              }
+            }, 400);
+          }
+          return Boolean(res?.continued);
+        }
+        if (attempt < 2) {
+          await new Promise(resolve => setTimeout(resolve, 1000 * (attempt + 1)));
+        }
       }
-      if (attempt < 2) {
-        await new Promise(resolve => setTimeout(resolve, 1000 * (attempt + 1)));
+      pendingEndReport = { absoluteIndex, trackKey: key };
+      return false;
+    } finally {
+      if (activeEndReportKey === reportKey) {
+        activeEndReportKey = '';
+        activeEndReportPromise = null;
       }
     }
-    pendingEndReport = { absoluteIndex, trackKey: key };
-    return false;
-  } finally {
-    if (activeEndReportKey === reportKey) activeEndReportKey = '';
-  }
+  })();
+  activeEndReportPromise = task;
+  return task;
 }
 
 function canStandaloneContinueAtEnd() {
@@ -1309,20 +1332,26 @@ function dismissBootOverlay() {
 }
 
 // 歌单队列只带 hash，播到这首时才向服务端换直链（避免大歌单一上来解析几百条）。
-async function resolveTrackUrl(hash, quality = '', { provider = '', sync = true } = {}) {
+async function resolveTrackUrl(hash, quality = '', { provider = '', sync = true, timeoutMs = 15_000 } = {}) {
   if (!hash) return null;
+  const controller = typeof AbortController === 'function' ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
   try {
     const q = quality ? `&quality=${encodeURIComponent(quality)}` : '';
     const p = provider ? `&provider=${encodeURIComponent(provider)}` : '';
     const s = sync ? '' : '&sync=0';
     const endpoint = (!sync || (provider && provider !== 'kugou')) ? '/api/music/track-url' : '/api/kugou/track-url';
-    const r = await fetch(`${endpoint}?hash=${encodeURIComponent(hash)}${q}${p}${s}`);
+    const r = await fetch(`${endpoint}?hash=${encodeURIComponent(hash)}${q}${p}${s}`, {
+      ...(controller ? { signal: controller.signal } : {}),
+    });
     if (!r.ok) return null;
     const d = await r.json();
     if (!d?.url) return null;
     return { url: d.url, audioQuality: d.audioQuality || null };
   } catch {
     return null;
+  } finally {
+    if (timer) clearTimeout(timer);
   }
 }
 
@@ -1369,11 +1398,19 @@ async function resolveAudioSrc(track, { forceRefresh = false } = {}) {
       });
       const compactUrl = typeof resolved === 'string' ? resolved : resolved?.url;
       if (compactUrl) {
+        const fetchedAt = Date.now();
+        const resolvedQuality = resolved?.audioQuality || REMOTE_COMPACT_QUALITY;
         track._remoteAudioUrl = compactUrl;
-        track._remoteAudioQuality = resolved?.audioQuality || REMOTE_COMPACT_QUALITY;
-        track._remoteAudioFetchedAt = Date.now();
+        track._remoteAudioQuality = resolvedQuality;
+        track._remoteAudioFetchedAt = fetchedAt;
+        const cur = state.queue[state.index];
+        if (cur && cur !== track && trackKey(cur) === trackKey(track)) {
+          cur._remoteAudioUrl = compactUrl;
+          cur._remoteAudioQuality = resolvedQuality;
+          cur._remoteAudioFetchedAt = fetchedAt;
+        }
         if (trackStillCurrent(track)) {
-          paintAudioQuality({ ...track, audioQuality: track._remoteAudioQuality });
+          paintAudioQuality({ ...track, audioQuality: resolvedQuality });
         }
         return compactUrl;
       }
@@ -1390,10 +1427,17 @@ async function resolveAudioSrc(track, { forceRefresh = false } = {}) {
     const url = typeof resolved === 'string' ? resolved : resolved?.url;
     const q = typeof resolved === 'object' ? (resolved?.audioQuality || null) : null;
     if (url) {
+      const fetchedAt = Date.now();
       track.audioUrl = url;
-      track._audioFetchedAt = Date.now();
+      track._audioFetchedAt = fetchedAt;
+      if (q) track.audioQuality = q;
+      const cur = state.queue[state.index];
+      if (cur && cur !== track && trackKey(cur) === trackKey(track)) {
+        cur.audioUrl = url;
+        cur._audioFetchedAt = fetchedAt;
+        if (q) cur.audioQuality = q;
+      }
       if (q) {
-        track.audioQuality = q;
         // 懒解析档位到手晚于首屏渲染，补一次（仅限当前曲，不覆盖正在播的角标）
         if (trackStillCurrent(track)) paintAudioQuality(track);
       }
@@ -2492,6 +2536,16 @@ async function resumeAsLeader() {
   }
   const idx = Math.max(0, Math.min(state.index, state.queue.length - 1));
   state.index = idx;
+  if (!state.standalone && idx >= state.queue.length - 1
+    && (pendingEndReport || (state.continuePoolActive && audio?.ended && isAudioBoundToCurrentTrack()))) {
+    const continued = await reportQueueEnd();
+    if (!continued) updatePlayButtons(false);
+    return;
+  }
+  if (!state.standalone && audio?.ended && idx < state.queue.length - 1 && !state.serverPaused) {
+    await playIndex(idx + 1, { autoplay: true });
+    return;
+  }
   const t = state.queue[idx];
   const resumeAt = Number.isFinite(serverProgress) ? Math.max(0, serverProgress) : 0;
   const autoplay = !state.serverPaused;
@@ -2525,12 +2579,13 @@ async function resumeAsLeader() {
   });
 }
 
-export function applyLeader(leader) {
+export function applyLeader(leader, { awaitingIdentify = false } = {}) {
   if (state.standalone) {
     state.isFollower = false;
     updatePlayHereButton();
     return;
   }
+  if (shouldIgnorePendingAnonLeader(leader, { awaitingIdentify })) return;
   const prevFollower = Boolean(state.isFollower);
   const nextLeader = leader && leader.clientId
     ? {
@@ -2618,7 +2673,15 @@ export function initPlayer() {
         }
       } else {
         // 队尾先让服务端接续播池；WS 漏广播或瞬断时自动重试并回拉。
-        await reportQueueEnd();
+        const continued = await reportQueueEnd();
+        if (!continued && !state.standalone && !state.isFollower
+          && state.index >= state.queue.length - 1 && audio?.ended) {
+          desiredAutoplay = false;
+          pendingAutoResume = false;
+          state.serverPaused = true;
+          updatePlayButtons(false);
+          reportProgress(true);
+        }
       }
     } else {
       npBox.classList.add('hidden');
@@ -2677,17 +2740,44 @@ export function initPlayer() {
       || (audio.ended && state.standalone && canStandaloneContinueAtEnd())) {
       return;
     }
-    updatePlayButtons(false);
+    const deferTailPause = !state.standalone
+      && state.continuePoolActive
+      && audio.ended
+      && state.queue.length > 0
+      && state.index >= state.queue.length - 1;
+    if (!deferTailPause) updatePlayButtons(false);
     // 换 src 会先冒出一次 pause。这次正在 playIndex 里，真正的暂停由 play 事件或显式 sync 报。
     if (suppressPauseSync) return;
-    desiredAutoplay = false;
-    pendingAutoResume = false;
-    state.serverPaused = true;
     if (audio.ended && state.queue.length && state.index >= state.queue.length - 1) {
+      if (deferTailPause) {
+        if (isAudioBoundToCurrentTrack()) {
+          const endIndex = state.index;
+          const endOffset = state.offset;
+          const endKey = trackKey(state.queue[endIndex]);
+          reportQueueEnd().then(continued => {
+            if (!continued && !state.standalone && !state.isFollower
+              && state.index === endIndex && state.offset === endOffset
+              && trackKey(state.queue[state.index]) === endKey && audio.ended) {
+              desiredAutoplay = false;
+              pendingAutoResume = false;
+              state.serverPaused = true;
+              updatePlayButtons(false);
+              reportProgress(true);
+            }
+          });
+        }
+        return;
+      }
+      desiredAutoplay = false;
+      pendingAutoResume = false;
+      state.serverPaused = true;
       if (isAudioBoundToCurrentTrack()) reportQueueEnd();
       reportProgress(true);
       return;
     }
+    desiredAutoplay = false;
+    pendingAutoResume = false;
+    state.serverPaused = true;
     syncToServer(state.index, { paused: true, ended: Boolean(audio.ended) });
     reportProgress(true);
   });
@@ -2847,6 +2937,8 @@ async function bootCurrent({ silent = false, keepOverlay = false } = {}) {
     const prevQueueLength = state.queue.length;
     const prevAbsoluteIndex = prevQueueLength ? state.index + state.offset : -1;
     const prevTrackKey = prevQueueLength ? trackKey(state.queue[state.index]) : '';
+    const wasAudioBound = isAudioBoundToCurrentTrack();
+    const wasAudioEnded = Boolean(audio?.ended);
     const nextQueue = Array.isArray(data.queue) ? data.queue : [];
     const nextOffset = data.queueOffset || 0;
     const nextIndex = nextQueue.length
@@ -2922,6 +3014,20 @@ async function bootCurrent({ silent = false, keepOverlay = false } = {}) {
         return;
       }
       pendingEndReport = null;
+    }
+    if (shouldRecoverEndedTailOnSync({
+      standalone: state.standalone,
+      isFollower: state.isFollower,
+      continuePoolActive: state.continuePoolActive,
+      audioEnded: wasAudioEnded,
+      audioBound: wasAudioBound,
+      prevAbsoluteIndex,
+      prevTrackKey,
+      remote: data,
+    }, trackKey)) {
+      const continued = await reportQueueEnd();
+      if (!continued) updatePlayButtons(false);
+      return;
     }
     await playIndex(state.index, {
       autoplay: state.standalone ? false : plan.play,

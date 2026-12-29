@@ -396,7 +396,7 @@ export function createApp(options = {}) {
     rememberVolume,
   });
   mountControlRoute(app, { getRuntime: () => runtime, broadcast, sendToClient, db, rememberVolume });
-  mountPlaysRoutes(app);
+  mountPlaysRoutes(app, { getRuntime: () => runtime, broadcast, db });
   mountSearchRoute(app, searchDeps);
   mountFavoriteRoutes(app, { db });
   mountLikeRoutes(app, { db });

@@ -223,6 +223,35 @@ function connectWs() {
       return;
     }
     const socket = ws;
+    let identifySent = false;
+    let awaitingIdentify = false;
+    let identifyAckTimer = null;
+    const clearIdentifyAckTimer = () => {
+      if (identifyAckTimer) { clearTimeout(identifyAckTimer); identifyAckTimer = null; }
+    };
+    const sendIdentify = targetSocket => {
+      if (identifySent || targetSocket.readyState !== 1) return;
+      identifySent = true;
+      awaitingIdentify = true;
+      clearIdentifyAckTimer();
+      identifyAckTimer = setTimeout(() => {
+        identifyAckTimer = null;
+        awaitingIdentify = false;
+      }, 2000);
+      try {
+        // identify 只报身份，不带播放权：断线重连不复活旧意图，
+        // 想再接管必须重新点一次「在此设备播放」。
+        targetSocket.send(JSON.stringify({
+          type: 'identify',
+          clientId: getClientId(),
+          kind: detectClientKind(),
+          standalone: detectStandaloneMobile(),
+        }));
+      } catch {
+        clearIdentifyAckTimer();
+        awaitingIdentify = false;
+      }
+    };
     ws.addEventListener('open', () => {
       if (socket !== ws) return;
       const reconnected = everConnected;
@@ -230,11 +259,14 @@ function connectWs() {
       attempt = 0;
       setStatus('● 在线');
       applyConnectionState(true);
+      sendIdentify(socket);
       if (reconnected) syncFromServer({ silent: true, keepOverlay: true });
     });
     ws.addEventListener('close', () => {
       if (socket !== ws) return;
       clearProbe();
+      clearIdentifyAckTimer();
+      awaitingIdentify = false;
       setStatus('● 离线');
       applyConnectionState(false);
       // 认领随连接结束即死，旧意图清掉，不留给重连自动复活。
@@ -254,16 +286,7 @@ function connectWs() {
       if (evt.type === 'pong') return;
       if ((evt.type === 'hello' || evt.type === 'state') && evt.runtime) {
         if (evt.type === 'hello' && socket.readyState === 1) {
-          try {
-            // identify 只报身份，不带播放权：断线重连不复活旧意图，
-            // 想再接管必须重新点一次「在此设备播放」。
-            socket.send(JSON.stringify({
-              type: 'identify',
-              clientId: getClientId(),
-              kind: detectClientKind(),
-              standalone: detectStandaloneMobile(),
-            }));
-          } catch { /* ignore */ }
+          sendIdentify(socket);
         }
         if (!detectStandaloneMobile()) {
           mediaSession.noteRuntime(evt.runtime, { origin: evt.origin });
@@ -272,7 +295,11 @@ function connectWs() {
         return;
       }
       if (evt.type === 'leader') {
-        applyLeader(evt.leader);
+        applyLeader(evt.leader, { awaitingIdentify });
+        if (!evt.leader || !/^anon-\d+$/.test(String(evt.leader.clientId || ''))) {
+          clearIdentifyAckTimer();
+          awaitingIdentify = false;
+        }
         return;
       }
       if (evt.type === 'progress') {
