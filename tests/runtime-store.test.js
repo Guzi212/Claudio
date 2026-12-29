@@ -15,6 +15,9 @@ import {
 } from '../server/runtime-store.js';
 import { createApp } from '../server/app.js';
 import { CONTINUE_POOL_KEY } from '../server/continue-pool.js';
+import { mountPlaylistRoutes } from '../server/api/playlists.js';
+import { applyControl, applyProgress } from '../server/playback-control.js';
+import { applyRuntimePlayback } from '../server/queue-source.js';
 
 const require = createRequire(import.meta.url);
 const { DatabaseSync } = require('node:sqlite');
@@ -736,5 +739,219 @@ describe('服务端重启快照恢复与桌面端空队列自动续播 E2E', () 
     h.player.applyRuntime(continuedEvt.runtime, { origin: continuedEvt.origin });
     await waitUntil(() => h.elements.get('np-title').textContent === '复播A' && h.audio.src.includes('hash-ra') && !h.audio.paused);
     expect(h.audio.src).toContain('hash-ra');
+  });
+
+  it('换曲 replace 后首个 progress 抵达前重启：新曲进度和时长归零；同曲 append 与 pause 保留原位置', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'claudio-rt-replace-reset-'));
+    tmpDirs.push(dir);
+    const dbPath = path.join(dir, 'state.db');
+    const realFetch = globalThis.fetch;
+
+    const srv1 = await startServer(dir, dbPath);
+    await realFetch(`${srv1.baseUrl}/api/queue/external`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        mode: 'replace',
+        tracks: [{ title: '曲1' }, { title: '曲2' }],
+      }),
+    });
+
+    const ws1 = await connectWs(srv1.wsUrl);
+    cleanups.push(() => ws1.close());
+    await ws1.waitFor(m => m.type === 'hello');
+    ws1.send({ type: 'identify', clientId: 'desk-r1', kind: 'electron' });
+    await ws1.waitFor(m => m.type === 'leader' && m.leader?.clientId === 'desk-r1');
+
+    // 第 2 首播放至 87s / 240s
+    const p1 = ws1.waitFor(m => m.type === 'progress' && m.currentTime === 87);
+    ws1.send({ type: 'progress', index: 1, queueOffset: 0, currentTime: 87, duration: 240, paused: false, clientId: 'desk-r1' });
+    await p1;
+
+    // 立即 replace 换为单首 NewTrack，新曲尚未上报 progress 就重启服务
+    const repRes = await realFetch(`${srv1.baseUrl}/api/queue/external`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        mode: 'replace',
+        tracks: [{ title: 'NewTrack' }],
+      }),
+    });
+    expect(repRes.status).toBe(200);
+    await ws1.close();
+    await srv1.stop();
+
+    const srv2 = await startServer(dir, dbPath);
+    const statusAfterReplace = await realFetch(`${srv2.baseUrl}/api/status`).then(r => r.json());
+    expect(statusAfterReplace).toMatchObject({
+      index: 0,
+      currentTime: 0,
+      duration: 0,
+      paused: false,
+      nowPlaying: { title: 'NewTrack' },
+    });
+    const ws2 = await connectWs(srv2.wsUrl);
+    cleanups.push(() => ws2.close());
+    const hello2 = await ws2.waitFor(m => m.type === 'hello');
+    expect(hello2.runtime).toMatchObject({
+      index: 0,
+      currentTime: 0,
+      duration: 0,
+      paused: false,
+    });
+
+    // 同曲 NewTrack 上报 42s / 195s 后 append 并 pause，重启后必须保留位置
+    ws2.send({ type: 'identify', clientId: 'desk-r2', kind: 'electron' });
+    await ws2.waitFor(m => m.type === 'leader' && m.leader?.clientId === 'desk-r2');
+    const p2 = ws2.waitFor(m => m.type === 'progress' && m.currentTime === 42);
+    ws2.send({ type: 'progress', index: 0, queueOffset: 0, currentTime: 42, duration: 195, paused: false, clientId: 'desk-r2' });
+    await p2;
+
+    const appRes = await realFetch(`${srv2.baseUrl}/api/queue/external`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        mode: 'append',
+        tracks: [{ title: 'AppendTrack' }],
+      }),
+    });
+    expect(appRes.status).toBe(200);
+    const pauseRes = await realFetch(`${srv2.baseUrl}/api/control`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ command: 'pause' }),
+    });
+    expect(pauseRes.status).toBe(200);
+    await ws2.close();
+    await srv2.stop();
+
+    const srv3 = await startServer(dir, dbPath);
+    const statusAfterPause = await realFetch(`${srv3.baseUrl}/api/status`).then(r => r.json());
+    expect(statusAfterPause).toMatchObject({
+      index: 0,
+      currentTime: 42,
+      duration: 195,
+      paused: true,
+      nowPlaying: { title: 'NewTrack' },
+    });
+    expect(statusAfterPause.queue.map(t => t.title)).toEqual(['NewTrack', 'AppendTrack']);
+
+    // 经 HTTP state 切换索引清零旧进度，同索引 pause 保留进度；advance 切换索引同样清零
+    const stateSameIdx = await realFetch(`${srv3.baseUrl}/api/runtime/state`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ index: 0, queueOffset: 0, paused: true, ended: false }),
+    }).then(r => r.json());
+    expect(stateSameIdx.ok).toBe(true);
+    expect(await realFetch(`${srv3.baseUrl}/api/status`).then(r => r.json())).toMatchObject({
+      index: 0,
+      currentTime: 42,
+      duration: 195,
+    });
+
+    await realFetch(`${srv3.baseUrl}/api/runtime/state`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ index: 1, queueOffset: 0, paused: false, ended: false }),
+    });
+    expect(await realFetch(`${srv3.baseUrl}/api/status`).then(r => r.json())).toMatchObject({
+      index: 1,
+      currentTime: 0,
+      duration: 0,
+    });
+  });
+
+  it('playlists/play、music/play、applyRuntimePlayback、applyControl 与 applyProgress 切曲归零且同曲保留', async () => {
+    const routes = {};
+    const app = {
+      get: (p, h) => { routes[`GET ${p}`] = h; },
+      post: (p, h) => { routes[`POST ${p}`] = h; },
+    };
+    const runtime = {
+      queue: [{ title: '旧曲', artist: 'A', kugouId: 'old-1' }],
+      index: 0,
+      queueOffset: 0,
+      paused: false,
+      trackEnded: false,
+      currentTime: 66,
+      duration: 210,
+    };
+    const onRuntimeChange = vi.fn();
+    mountPlaylistRoutes(app, {
+      runtime,
+      db: { addPlay: vi.fn() },
+      broadcast: vi.fn(),
+      onRuntimeChange,
+      fetchUserPlaylistTracks: vi.fn(async () => ({
+        tracks: [{ title: '歌单首曲', artist: 'P', hash: 'pl-1' }, { title: '歌单二曲', artist: 'P', hash: 'pl-2' }],
+      })),
+    });
+    const call = async (key, body) => {
+      const res = {
+        statusCode: 200,
+        status(code) { this.statusCode = code; return this; },
+        json(val) { this.body = val; return this; },
+      };
+      await routes[key]({ body }, res);
+      return res;
+    };
+
+    // 1. 歌单整单替换清零
+    await call('POST /api/kugou/playlists/play', { playlist: { listid: '12', name: '测试单' } });
+    expect(runtime).toMatchObject({ index: 0, currentTime: 0, duration: 0 });
+
+    // 2. 单曲非空 append 保留当前曲进度与时长
+    runtime.currentTime = 33;
+    runtime.duration = 180;
+    await call('POST /api/music/play', { mode: 'append', track: { hash: 'ap-1', title: '追加曲' } });
+    expect(runtime).toMatchObject({ index: 0, currentTime: 33, duration: 180 });
+
+    // 3. 单曲 replace 清零；空队列 append 清零
+    await call('POST /api/music/play', { mode: 'replace', track: { hash: 'rep-1', title: '替换曲' } });
+    expect(runtime).toMatchObject({ index: 0, currentTime: 0, duration: 0 });
+    runtime.queue = [];
+    runtime.currentTime = 55;
+    runtime.duration = 200;
+    await call('POST /api/music/play', { mode: 'append', track: { hash: 'em-1', title: '空队首曲' } });
+    expect(runtime).toMatchObject({ index: 0, currentTime: 0, duration: 0 });
+
+    // 4. applyRuntimePlayback 仅在 index 变化时清零
+    runtime.queue = [{ title: 'A' }, { title: 'B' }];
+    runtime.index = 0;
+    runtime.currentTime = 40;
+    runtime.duration = 200;
+    applyRuntimePlayback(runtime, { index: 0, paused: true, ended: false });
+    expect(runtime).toMatchObject({ index: 0, currentTime: 40, duration: 200 });
+    applyRuntimePlayback(runtime, { index: 1, paused: false, ended: false });
+    expect(runtime).toMatchObject({ index: 1, currentTime: 0, duration: 0 });
+
+    // 5. applyControl next/prev/jump 与队尾重播 restartFromStart 归零 duration
+    runtime.currentTime = 50;
+    runtime.duration = 200;
+    applyControl(runtime, { command: 'prev' });
+    expect(runtime).toMatchObject({ index: 0, currentTime: 0, duration: 0 });
+    runtime.currentTime = 50;
+    runtime.duration = 200;
+    applyControl(runtime, { command: 'next' });
+    expect(runtime).toMatchObject({ index: 1, currentTime: 0, duration: 0 });
+    runtime.currentTime = 50;
+    runtime.duration = 200;
+    applyControl(runtime, { command: 'jump', value: 0 });
+    expect(runtime).toMatchObject({ index: 0, currentTime: 0, duration: 0 });
+    runtime.index = 1;
+    runtime.trackEnded = true;
+    runtime.currentTime = 180;
+    runtime.duration = 200;
+    applyControl(runtime, { command: 'play' });
+    expect(runtime).toMatchObject({ index: 0, currentTime: 0, duration: 0 });
+
+    // 6. applyProgress 切换 index 时若未带 currentTime/duration 则归零，携带则采用新值
+    runtime.index = 0;
+    runtime.currentTime = 90;
+    runtime.duration = 240;
+    applyProgress(runtime, { index: 1 });
+    expect(runtime).toMatchObject({ index: 1, currentTime: 0, duration: 0 });
+    applyProgress(runtime, { index: 0, currentTime: 12, duration: 150 });
+    expect(runtime).toMatchObject({ index: 0, currentTime: 12, duration: 150 });
   });
 });

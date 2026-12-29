@@ -301,6 +301,8 @@ export function mountExternalQueueRoutes(app, deps = {}) {
           runtime.queueOffset = 0;
           runtime.index = 0;
           runtime.paused = false;
+          runtime.currentTime = 0;
+          runtime.duration = 0;
           markQueueSource(runtime, 'bot');
         } else {
           const prevLen = Array.isArray(runtime.queue) ? runtime.queue.length : 0;
@@ -310,6 +312,8 @@ export function mountExternalQueueRoutes(app, deps = {}) {
           if (wasEmpty) {
             runtime.index = 0;
             runtime.paused = false;
+            runtime.currentTime = 0;
+            runtime.duration = 0;
             markQueueSource(runtime, 'bot');
           } else if (wasFinished) {
             runtime.index = prevLen;

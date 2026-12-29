@@ -128,6 +128,8 @@ export function mountPlaylistRoutes(app, deps = {}) {
       runtime.queueOffset = 0;
       runtime.index = 0;
       runtime.paused = false;
+      runtime.currentTime = 0;
+      runtime.duration = 0;
       markQueueSource(runtime, 'playlist');
       runtime.lastSay = `已切到歌单《${playlist.name || '未命名'}》，共 ${queue.length} 首。`;
       try {
@@ -176,12 +178,16 @@ export function mountPlaylistRoutes(app, deps = {}) {
       if (wasEmpty) {
         runtime.index = 0;
         runtime.paused = false;
+        runtime.currentTime = 0;
+        runtime.duration = 0;
       }
     } else {
       runtime.queue = [item];
       runtime.queueOffset = 0;
       runtime.index = 0;
       runtime.paused = false;
+      runtime.currentTime = 0;
+      runtime.duration = 0;
     }
     const db = deps.db || defaultDb;
     markQueueSource(runtime, 'search');
