@@ -237,6 +237,24 @@ export function shouldRecoverEndedTailOnSync({
   return Boolean(key) && key === prevTrackKey;
 }
 
+// 服务端异常重启等导致远端返回空队列时，若本机桌面端原本正在活跃播放且续播池启用，
+// 不应直接静音清空停死在 queue=[] + paused=true，而是主动触发服务端从续播池恢复。
+export function shouldRecoverEmptyQueueFromPool({
+  standalone = false,
+  isFollower = false,
+  continuePoolActive = false,
+  remoteQueueLength = 0,
+  hadActivePlayback = false,
+} = {}) {
+  return Boolean(
+    !standalone
+    && !isFollower
+    && continuePoolActive
+    && remoteQueueLength === 0
+    && hadActivePlayback,
+  );
+}
+
 // WS 重连后核对是否有未送达的队尾结束上报：服务端仍停在同一首队尾曲目时补报一次。
 export function shouldFlushPendingEnd(pending, remote, trackKeyFn = defaultTrackKey) {
   if (!pending || !remote || !Array.isArray(remote.queue) || !remote.queue.length) return false;

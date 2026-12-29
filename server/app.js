@@ -28,6 +28,7 @@ import { continuePoolViewForClient, hydrateClientContinuePools, readContinuePool
 import { mountContinuePoolRoutes } from './api/continue-pool.js';
 import { mountRuntimeRoutes } from './api/runtime.js';
 import { readSavedVolume, hasSavedVolume, createVolumeSaver } from './volume-store.js';
+import { readRuntimeSnapshot, createRuntimeSaver } from './runtime-store.js';
 import { mountTtsRoutes } from './tts.js';
 import { mountSettingsRoutes } from './api/settings.js';
 import { mountLyricRoute } from './api/lyric.js';
@@ -130,27 +131,34 @@ export function createApp(options = {}) {
   app.use(hostGuard);
   app.use(express.json({ limit: '1mb' }));
 
-  // 简单运行时状态（in-memory）：当前 queue + 索引
+  const nowFn = typeof options.now === 'function' ? options.now : Date.now;
+  const savedRuntime = readRuntimeSnapshot(db, { now: nowFn });
+
+  // 简单运行时状态（in-memory + SQLite 快照恢复）：当前 queue + 索引
   const runtime = {
-    queue: [],      // [{title, artist, kugouId, audioUrl, ...}]
-    index: 0,       // 当前播放索引
-    queueOffset: 0, // 当前队列累计裁掉的头部曲目数
-    paused: false,
-    lastSay: '',
+    queue: savedRuntime?.queue || [],      // [{title, artist, kugouId, audioUrl, ...}]
+    index: savedRuntime?.index ?? 0,       // 当前播放索引
+    queueOffset: savedRuntime?.queueOffset ?? 0, // 当前队列累计裁掉的头部曲目数
+    paused: savedRuntime?.paused ?? false,
+    lastSay: savedRuntime?.lastSay || '',
     active: false,  // PWA 是否连着 WS
-    queueSource: null, // bot | playlist
-    trackEnded: false, // 当前这首已自然结束；外部队列要到最后一首结束才算放完
+    queueSource: savedRuntime?.queueSource || null, // bot | playlist
+    trackEnded: savedRuntime?.trackEnded ?? false, // 当前这首已自然结束；外部队列要到最后一首结束才算放完
     volume: readSavedVolume(db), // 0-100，prefs 里的上次音量；没有则默认 30
     volumeExplicit: hasSavedVolume(db), // false 表示 30 只是默认值，用户没显式设过
-    currentTime: 0,
-    duration: 0,
-    lastReason: '',
-    queuedAt: null,
-    queuedSource: '',
+    currentTime: savedRuntime?.currentTime ?? 0,
+    duration: savedRuntime?.duration ?? 0,
+    lastReason: savedRuntime?.lastReason || '',
+    queuedAt: savedRuntime?.queuedAt || null,
+    queuedSource: savedRuntime?.queuedSource || '',
+    activeAgent: savedRuntime?.activeAgent || null,
     scene: readSavedScene(db),
     continuePool: readContinuePool(db),
   };
   hydrateClientContinuePools(runtime, db);
+  const runtimeSaver = createRuntimeSaver({ db, now: nowFn });
+  const persistRuntime = (opts = {}) => runtimeSaver.remember(runtime, opts);
+  const onRuntimeChange = () => persistRuntime({ force: true });
 
   const wss = new WebSocketServer({ noServer: true });
   const wsClients = createStreamRegistry();
@@ -364,7 +372,7 @@ export function createApp(options = {}) {
 
   // stateBroadcast 的回声规则和续播结束处理集中在 runtime 路由。
   mountRuntimeRoutes(app, {
-    runtime, broadcast, db,
+    runtime, broadcast, db, onRuntimeChange,
     ...(typeof options.random === 'function' ? { random: options.random } : {}),
     canReportState: clientId => wsClients.canReportState(clientId),
     statusOptions: () => ({
@@ -394,8 +402,9 @@ export function createApp(options = {}) {
     broadcast,
     db,
     rememberVolume,
+    onRuntimeChange,
   });
-  mountControlRoute(app, { getRuntime: () => runtime, broadcast, sendToClient, db, rememberVolume });
+  mountControlRoute(app, { getRuntime: () => runtime, broadcast, sendToClient, db, rememberVolume, onRuntimeChange });
   mountPlaysRoutes(app, { getRuntime: () => runtime, broadcast, db });
   mountSearchRoute(app, searchDeps);
   mountFavoriteRoutes(app, { db });
@@ -531,8 +540,13 @@ export function createApp(options = {}) {
   mountQQReloginRoutes(app);
   mountStudioRoutes(app, { getRuntime: () => runtime });
   mountTestRoutes(app);
-  mountPlaylistRoutes(app, { runtime, broadcast });
-  mountExternalQueueRoutes(app, { runtime, broadcast, sendToClient, db, ...externalQueueDeps });
+  mountPlaylistRoutes(app, {
+    runtime,
+    broadcast,
+    onRuntimeChange,
+    onRuntimeUrlSync: () => persistRuntime(),
+  });
+  mountExternalQueueRoutes(app, { runtime, broadcast, sendToClient, db, onRuntimeChange, ...externalQueueDeps });
   mountHostAskRoutes(app, {
     broadcast,
     sendToClient,
@@ -592,9 +606,12 @@ export function createApp(options = {}) {
         }
         if (msg?.type === 'progress') {
           if (!wsClients.isLeader(ws)) return;
-          const before = runtime.volume;
+          const beforeVol = runtime.volume;
+          const beforeIndex = runtime.index;
+          const beforePaused = runtime.paused;
           if (!applyProgress(runtime, msg)) return;
-          if (runtime.volume !== before) volumeSaver.remember(runtime.volume);
+          if (runtime.volume !== beforeVol) volumeSaver.remember(runtime.volume);
+          persistRuntime({ force: runtime.index !== beforeIndex || runtime.paused !== beforePaused });
           const entry = wsClients.getClient(ws);
           const origin = (typeof msg.clientId === 'string' && msg.clientId.trim()) || entry?.clientId || '';
           broadcast(progressBroadcast(runtime, origin));
@@ -643,6 +660,7 @@ export function createApp(options = {}) {
   function stopBackground() {
     clearInterval(wsPingTimer);
     clearAllInboxTimers();
+    runtimeSaver.stop();
   }
 
   return {
@@ -654,6 +672,7 @@ export function createApp(options = {}) {
     sendToClient,
     clientInbox,
     db,
+    flushRuntime: () => runtimeSaver.flush(),
     stopBackground,
   };
 }
@@ -674,6 +693,7 @@ export async function start() {
   let shuttingDown = false;
   const stopAllBackground = () => {
     shuttingDown = true;
+    instance.flushRuntime?.();
     stopAutoRefresh();
     stopNeteaseAutoRefresh();
     stopQQAutoRefresh();

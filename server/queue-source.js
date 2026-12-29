@@ -85,7 +85,11 @@ export function applyRuntimePlayback(runtime, { index, paused, ended } = {}) {
   if (typeof index === 'number' && Number.isFinite(index)) {
     const max = Math.max(queue.length - 1, 0);
     const next = Math.max(0, Math.min(index, max));
-    if (next !== runtime.index) runtime.trackEnded = false;
+    if (next !== runtime.index) {
+      runtime.trackEnded = false;
+      runtime.currentTime = 0;
+      runtime.duration = 0;
+    }
     runtime.index = next;
   }
   if (typeof paused === 'boolean') runtime.paused = paused;

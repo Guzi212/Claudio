@@ -706,3 +706,110 @@ describe('点踩剔除续播池与防首尾连放', () => {
     expect(runtime.queue[runtime.index].title).toBe('B');
   });
 });
+
+describe('空队列与活跃续播池兜底续播', () => {
+  it('队尾 + 池 active + loop=true 多轮绕回必续上且重启后游标连续', async () => {
+    const prefs = new Map();
+    const db = {
+      getPref: key => prefs.get(key) ?? null,
+      setPref: (key, val) => prefs.set(key, String(val)),
+      delPref: key => prefs.delete(key),
+      addPlay: vi.fn(),
+      addFeedback: vi.fn(() => 1),
+    };
+    let s = setup({ db });
+    await s.set({ batchSize: 2, loop: true, tracks: [{ title: 'A' }, { title: 'B' }, { title: 'C' }] });
+    for (let round = 0; round < 3; round += 1) {
+      const endRes = await s.end({ index: s.runtime.queue.length - 1 });
+      expect(endRes.body.continued).toBe(true);
+      expect(s.runtime.paused).toBe(false);
+      expect(s.runtime.trackEnded).toBe(false);
+      expect(s.runtime.continuePool.continuedCount).toBe((round + 1) * 2);
+      // 模拟服务端重启后从持久化继续续播
+      const nextRuntime = {
+        queue: structuredClone(s.runtime.queue),
+        index: s.runtime.index,
+        queueOffset: s.runtime.queueOffset || 0,
+        paused: s.runtime.paused,
+        queueSource: s.runtime.queueSource,
+        trackEnded: s.runtime.trackEnded,
+        continuePool: readContinuePool(db),
+      };
+      s = setup({ db, runtime: nextRuntime });
+    }
+    expect(s.runtime.continuePool.continuedCount).toBe(6);
+    expect(s.runtime.continuePool.cursor).toBe(0);
+    expect(s.runtime.queue[s.runtime.index].title).toBe('B');
+  });
+
+  it('队列空 + paused + 活跃续播池：state(ended)、advance、play/toggle/next 均能续上不静默停住', async () => {
+    for (const trigger of ['state', 'advance', 'play', 'toggle', 'next']) {
+      const runtime = {
+        queue: [],
+        index: 0,
+        queueOffset: 0,
+        paused: true,
+        trackEnded: false,
+        volume: 30,
+        queueSource: 'bot',
+        continuePool: null,
+      };
+      const s = setup({ runtime });
+      await s.set({ batchSize: 2, loop: true, tracks: [{ title: '续1' }, { title: '续2' }] });
+      let res;
+      if (trigger === 'state') {
+        res = await s.call('POST /api/runtime/state', { index: 0, queueOffset: 0, paused: true, ended: true, clientId: 'desktop-a' });
+        expect(s.events.at(-1).origin).toBeUndefined();
+      } else if (trigger === 'advance') {
+        res = await s.call('POST /api/runtime/advance', { clientId: 'desktop-a' });
+      } else {
+        res = await s.call('POST /api/control', { command: trigger });
+      }
+      expect(res.statusCode).toBe(200);
+      expect(res.body.continued).toBe(true);
+      expect(s.runtime.queue.map(t => t.title)).toEqual(['续1', '续2']);
+      expect(s.runtime.index).toBe(0);
+      expect(s.runtime.paused).toBe(false);
+      expect(s.runtime.trackEnded).toBe(false);
+    }
+  });
+
+  it('空队列并发上报 ended（batchSize=1）只续一批，不重复塞歌', async () => {
+    const runtime = {
+      queue: [],
+      index: 0,
+      queueOffset: 0,
+      paused: true,
+      trackEnded: false,
+      volume: 30,
+      queueSource: 'bot',
+      continuePool: null,
+    };
+    const s = setup({ runtime });
+    await s.set({ batchSize: 1, loop: true, tracks: [{ title: '单1' }, { title: '单2' }] });
+    const [r1, r2] = await Promise.all([
+      s.call('POST /api/runtime/state', { index: 0, queueOffset: 0, paused: true, ended: true, clientId: 'desktop-a' }),
+      s.call('POST /api/runtime/state', { index: 0, queueOffset: 0, paused: true, ended: true, clientId: 'desktop-a' }),
+    ]);
+    expect([r1.body.continued, r2.body.continued].filter(Boolean)).toHaveLength(1);
+    expect([r1.body.stale, r2.body.stale].filter(Boolean)).toHaveLength(1);
+    expect(s.runtime.queue).toHaveLength(1);
+    expect(s.runtime.continuePool.continuedCount).toBe(1);
+  });
+
+  it('空队列且无活跃续播池时，toggle 仍安全停在队列是空的', async () => {
+    const runtime = {
+      queue: [],
+      index: 0,
+      queueOffset: 0,
+      paused: true,
+      trackEnded: false,
+      volume: 30,
+      continuePool: null,
+    };
+    const s = setup({ runtime });
+    const res = await s.call('POST /api/control', { command: 'toggle' });
+    expect(res.body).toMatchObject({ ok: true, command: 'toggle', paused: true, say: '队列是空的' });
+    expect(s.runtime.queue).toHaveLength(0);
+  });
+});

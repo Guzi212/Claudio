@@ -15,6 +15,7 @@ import {
   shouldFlushPendingEnd,
   shouldIgnorePendingAnonLeader,
   shouldPrefetchNextTrack,
+  shouldRecoverEmptyQueueFromPool,
   shouldRecoverEndedTailOnSync,
   shouldSkipEndedPauseSync,
   trimStandaloneQueue,
@@ -321,6 +322,7 @@ const prefetchInFlight = new Map();
 let pendingEndReport = null;
 let activeEndReportKey = '';
 let activeEndReportPromise = null;
+let activeEmptyRecoverPromise = null;
 let endFallbackTimer = null;
 let standaloneQueueGeneration = 0;
 let standaloneContinueInFlight = null;
@@ -463,14 +465,14 @@ function reportProgress(force = false) {
 
 // 把服务端的真实位置推回前端的镜像状态（避免 server / client 两边索引漂移）。
 // clientId 会跟着广播回来；这份页面看到自己的 origin 就不再改播放。
-function syncToServer(index, { paused = false, ended = false, timeoutMs = 10_000 } = {}) {
+function syncToServer(index, { paused = false, ended = false, queueOffset = state.offset, timeoutMs = 10_000 } = {}) {
   if (state.standalone || state.isFollower) return Promise.resolve(null);
   const controller = typeof AbortController === 'function' ? new AbortController() : null;
   const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
   return fetch('/api/runtime/state', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ index, queueOffset: state.offset, paused, ended, clientId: getClientId() }),
+    body: JSON.stringify({ index, queueOffset, paused, ended, clientId: getClientId() }),
     ...(controller ? { signal: controller.signal } : {}),
   })
     .then(res => (res.ok ? res.json() : null))
@@ -478,6 +480,80 @@ function syncToServer(index, { paused = false, ended = false, timeoutMs = 10_000
     .finally(() => {
       if (timer) clearTimeout(timer);
     });
+}
+
+// 空队列且续播池活跃时的自动恢复：复用同请求 promise、最多 3 次退避，避免误停在 queue=[] + paused=true。
+function recoverEmptyQueueFromPool() {
+  if (state.standalone || state.isFollower || !state.continuePoolActive) return Promise.resolve(false);
+  if (activeEmptyRecoverPromise) return activeEmptyRecoverPromise;
+  const beforeQueueRef = state.queue;
+  const task = (async () => {
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      if (state.standalone || state.isFollower) return false;
+      if (state.queue !== beforeQueueRef && state.queue.length > 0) return true;
+      const res = await syncToServer(0, { paused: true, ended: true, queueOffset: 0 });
+      if (state.queue !== beforeQueueRef && state.queue.length > 0) return true;
+      if (res?.ok && res.continued === true) {
+        clearEndFallbackTimer();
+        endFallbackTimer = setTimeout(() => {
+          endFallbackTimer = null;
+          if (!state.standalone && !state.isFollower && state.queue === beforeQueueRef) {
+            syncFromServer({ silent: true, keepOverlay: true });
+          }
+        }, 400);
+        return true;
+      }
+      if (res?.ok && res.continued === false && !res.stale) {
+        break;
+      }
+      if (attempt < 2) {
+        await new Promise(resolve => setTimeout(resolve, 1000 * (attempt + 1)));
+      }
+    }
+    if (!state.standalone && !state.isFollower && state.queue === beforeQueueRef) {
+      state.queue = [];
+      state.index = 0;
+      desiredAutoplay = false;
+      pendingAutoResume = false;
+      state.serverPaused = true;
+      if (audio && !audio.paused) audio.pause();
+      updatePlayButtons(false);
+      setConsoleDialog('等待点歌');
+      renderQueuePanel();
+      dismissBootOverlay();
+    }
+    return false;
+  })().finally(() => {
+    if (activeEmptyRecoverPromise === task) activeEmptyRecoverPromise = null;
+  });
+  activeEmptyRecoverPromise = task;
+  return task;
+}
+
+function triggerServerControlContinue(command, { onFailed = null } = {}) {
+  const beforeAbs = state.index + state.offset;
+  const beforeQueueRef = state.queue;
+  return fetch('/api/control', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ command }),
+  }).then(r => (r.ok ? r.json() : null)).then(res => {
+    if (res?.continued) {
+      clearEndFallbackTimer();
+      endFallbackTimer = setTimeout(() => {
+        endFallbackTimer = null;
+        if (!state.standalone && !state.isFollower && state.queue === beforeQueueRef && state.index + state.offset === beforeAbs) {
+          syncFromServer({ silent: true, keepOverlay: true });
+        }
+      }, 400);
+      return true;
+    }
+    if (onFailed) onFailed(res);
+    return false;
+  }).catch(() => {
+    if (onFailed) onFailed(null);
+    return false;
+  });
 }
 
 // 队尾结束上报：带同请求复用、最多 2 次退避重试（含同位置瞬态 stale），以及 WS 漏广播时的 HTTP 回拉兜底。
@@ -1750,25 +1826,18 @@ function goNext({ userInitiated = false } = {}) {
     showAlert('已经是最后一首');
     return;
   }
-  if (state.queue.length && state.continuePoolActive && !state.standalone && !state.isFollower) {
-    const beforeAbs = state.index + state.offset;
-    fetch('/api/control', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ command: 'next' }),
-    }).then(r => (r.ok ? r.json() : null)).then(res => {
-      if (res?.continued) {
-        clearEndFallbackTimer();
-        endFallbackTimer = setTimeout(() => {
-          endFallbackTimer = null;
-          if (!state.standalone && !state.isFollower && state.index + state.offset === beforeAbs) {
-            syncFromServer({ silent: true, keepOverlay: true });
-          }
-        }, 400);
-      } else if (state.index >= state.queue.length - 1) {
-        showAlert('已经是最后一首');
-      }
-    }).catch(() => showAlert('已经是最后一首'));
+  if (!state.queue.length && state.continuePoolActive && !state.standalone && !state.isFollower) {
+    triggerServerControlContinue('next', {
+      onFailed: () => showAlert('队列还是空的'),
+    });
+    return;
+  }
+  if (state.queue.length && state.index >= state.queue.length - 1 && state.continuePoolActive && !state.standalone && !state.isFollower) {
+    triggerServerControlContinue('next', {
+      onFailed: () => {
+        if (state.index >= state.queue.length - 1) showAlert('已经是最后一首');
+      },
+    });
     return;
   }
   showAlert(state.queue.length ? '已经是最后一首' : '队列还是空的');
@@ -1777,6 +1846,12 @@ function goNext({ userInitiated = false } = {}) {
 function togglePlayback() {
   resetAutoFailureGuard();
   pendingAutoResume = false;
+  if (!state.queue.length && state.continuePoolActive && !state.standalone && !state.isFollower) {
+    triggerServerControlContinue('play', {
+      onFailed: () => showAlert('还没有可播放队列'),
+    });
+    return;
+  }
   if (!hasRealAudioSrc() && state.queue.length) {
     playIndex(state.index || 0, { autoplay: true });
     return;
@@ -1787,6 +1862,17 @@ function togglePlayback() {
     return;
   }
   if (audio.paused) {
+    if (audio.ended && state.queue.length && state.index >= state.queue.length - 1
+      && state.continuePoolActive && !state.standalone && !state.isFollower) {
+      triggerServerControlContinue('play', {
+        onFailed: () => {
+          desiredAutoplay = true;
+          try { audio.currentTime = 0; } catch { /* ignore */ }
+          attemptPlay();
+        },
+      });
+      return;
+    }
     desiredAutoplay = true;
     if (audio.ended) {
       try { audio.currentTime = 0; } catch { /* ignore */ }
@@ -2329,10 +2415,31 @@ export function applyRuntime(runtime, { origin, targetClientId } = {}) {
     hasSrc: Boolean(audio?.getAttribute?.('src') || audio?.src),
     ended: Boolean(audio?.ended),
   }, runtime);
+  const prevQueueLen = state.queue.length;
+  const wasPlaying = Boolean(audio && !audio.paused && !audio.ended);
+  const wasEnded = Boolean(audio?.ended);
+  if (Array.isArray(runtime.queue) && runtime.queue.length === 0
+    && typeof activeEmptyRecoverPromise !== 'undefined' && activeEmptyRecoverPromise) {
+    return;
+  }
   const keepAdaptiveVolume = adaptiveVolumeApplied && runtime.volumeExplicit !== true;
   if (Number.isFinite(plan.volume) && !keepAdaptiveVolume) applyHeardVolume(plan.volume);
   else ensurePlaybackVolume();
   if (plan.applyQueue && plan.playIndex == null) {
+    if (!plan.queue?.length && prevQueueLen > 0 && state.continuePoolActive
+      && typeof shouldRecoverEmptyQueueFromPool === 'function'
+      && shouldRecoverEmptyQueueFromPool({
+        standalone: state.standalone,
+        isFollower: state.isFollower,
+        continuePoolActive: state.continuePoolActive,
+        remoteQueueLength: 0,
+        hadActivePlayback: wasPlaying
+          || (typeof desiredAutoplay !== 'undefined' && desiredAutoplay)
+          || (wasEnded && typeof isAudioBoundToCurrentTrack === 'function' && isAudioBoundToCurrentTrack()),
+      })) {
+      recoverEmptyQueueFromPool();
+      return;
+    }
     state.queue = plan.queue || [];
     state.index = plan.index;
     state.offset = plan.queueOffset;
@@ -2659,7 +2766,7 @@ export function initPlayer() {
   audio.addEventListener('ended', async () => {
     if (primingGesture || state.isFollower || waitKeepalive.isActive()) return;
     if (isPlaceholderAudioSrc(audio.getAttribute('src') || '')) return;
-    if (!isAudioBoundToCurrentTrack()) return;
+    if (state.queue.length && !isAudioBoundToCurrentTrack()) return;
     settleActiveSession('completed');
     if (state.index < state.queue.length - 1) {
       playIndex(state.index + 1);
@@ -2684,8 +2791,12 @@ export function initPlayer() {
         }
       }
     } else {
+      if (!state.standalone && !state.isFollower && state.continuePoolActive) {
+        await recoverEmptyQueueFromPool();
+        return;
+      }
       npBox.classList.add('hidden');
-      syncToServer(state.index, { paused: true });
+      syncToServer(state.index, { paused: true, ended: true });
     }
   });
 
@@ -2935,10 +3046,13 @@ async function bootCurrent({ silent = false, keepOverlay = false } = {}) {
     // fetch 期间若手机已提交点歌或通过 WS 离线补发收到定向歌单/回复，绝不用桌面 /api/now 覆写。
     if (state.standalone && (state.queue.length > 0 || isStandaloneDirectSession())) return;
     const prevQueueLength = state.queue.length;
+    const prevTrack = prevQueueLength ? state.queue[state.index] : null;
     const prevAbsoluteIndex = prevQueueLength ? state.index + state.offset : -1;
-    const prevTrackKey = prevQueueLength ? trackKey(state.queue[state.index]) : '';
+    const prevTrackKey = prevQueueLength ? trackKey(prevTrack) : '';
     const wasAudioBound = isAudioBoundToCurrentTrack();
     const wasAudioEnded = Boolean(audio?.ended);
+    const wasPlaying = Boolean(audio && !audio.paused && !audio.ended && hasRealAudioSrc());
+    const wasDesiredAutoplay = desiredAutoplay;
     const nextQueue = Array.isArray(data.queue) ? data.queue : [];
     const nextOffset = data.queueOffset || 0;
     const nextIndex = nextQueue.length
@@ -2982,13 +3096,37 @@ async function bootCurrent({ silent = false, keepOverlay = false } = {}) {
     if (plan.dialog) setConsoleDialog(plan.dialog);
     if (!keepOverlay) dismissBootOverlay();
     if (!nextQueue.length) {
+      if (activeEmptyRecoverPromise) return;
+      if (shouldRecoverEmptyQueueFromPool({
+        standalone: state.standalone,
+        isFollower: state.isFollower,
+        continuePoolActive: state.continuePoolActive,
+        remoteQueueLength: 0,
+        hadActivePlayback: wasPlaying || wasDesiredAutoplay || (wasAudioEnded && wasAudioBound),
+      })) {
+        await recoverEmptyQueueFromPool();
+        return;
+      }
       state.queue = [];
+      state.index = 0;
       if (data.lastSay) {
         appliedSay = data.lastSay;
         setConsoleDialog(data.lastSay);
       }
       renderQueuePanel();
       return;
+    }
+    const sameTrack = prevQueueLength > 0
+      && prevAbsoluteIndex === nextAbsoluteIndex
+      && Boolean(prevTrackKey)
+      && prevTrackKey === nextTrackKey;
+    if (sameTrack && prevTrack) {
+      const merged = nextQueue[nextIndex];
+      if (merged && merged !== prevTrack) {
+        for (const field of ['audioUrl', '_audioFetchedAt', 'audioQuality', '_remoteAudioUrl', '_remoteAudioQuality', '_remoteAudioFetchedAt']) {
+          if (merged[field] == null && prevTrack[field] != null) merged[field] = prevTrack[field];
+        }
+      }
     }
     state.queue = nextQueue;
     state.index = nextIndex;
@@ -3027,6 +3165,10 @@ async function bootCurrent({ silent = false, keepOverlay = false } = {}) {
     }, trackKey)) {
       const continued = await reportQueueEnd();
       if (!continued) updatePlayButtons(false);
+      return;
+    }
+    if (sameTrack && wasAudioBound && wasPlaying && !state.serverPaused) {
+      prefetchNextTrack();
       return;
     }
     await playIndex(state.index, {
