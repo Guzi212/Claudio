@@ -186,7 +186,7 @@ export function applyControl(runtime, { command, arg, value, db } = {}) {
         };
       }
       const wasEnded = runtime.trackEnded === true;
-      if (queue.length && continueFromPool(runtime, { db })) {
+      if (continueFromPool(runtime, { db })) {
         return {
           ...base(),
           command: 'next',
@@ -222,6 +222,19 @@ export function applyControl(runtime, { command, arg, value, db } = {}) {
       return { ...base(), command: 'pause', say: '⏸ 暂停', feedback: null };
     case 'play':
     case 'resume':
+      if (!queue.length) {
+        if (continueFromPool(runtime, { db })) {
+          return {
+            ...base(),
+            command: 'play',
+            continued: true,
+            say: `▶ ${runtime.queue[runtime.index]?.title || ''}`,
+            feedback: null,
+          };
+        }
+        runtime.paused = true;
+        return { ...base(), command: 'play', say: '队列是空的', feedback: null };
+      }
       if (queueFinished(runtime)) {
         if (continueFromPool(runtime, { db })) {
           return {
@@ -240,6 +253,15 @@ export function applyControl(runtime, { command, arg, value, db } = {}) {
       return { ...base(), command: 'play', say: '▶ 继续', feedback: null };
     case 'toggle': {
       if (!queue.length) {
+        if (continueFromPool(runtime, { db })) {
+          return {
+            ...base(),
+            command: 'toggle',
+            continued: true,
+            say: `▶ ${runtime.queue[runtime.index]?.title || ''}`,
+            feedback: null,
+          };
+        }
         runtime.paused = true;
         return { ...base(), command: 'toggle', say: '队列是空的', feedback: null };
       }

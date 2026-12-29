@@ -762,9 +762,12 @@ export function removeTrackFromContinuePool(runtime, track = {}, { db = null } =
 export function continueFromPool(runtime, { db, random = Math.random } = {}) {
   const current = runtime.continuePool;
   if (!continuePoolView(runtime)?.active) return false;
+  if (!Array.isArray(runtime.queue)) runtime.queue = [];
   // 先落盘，再同步切换 runtime；并发结束请求之间没有 await 窗口。
   const pool = { ...current, tracks: [...current.tracks] };
-  const prevTailTrack = runtime.queue?.[runtime.queue.length - 1] || null;
+  if (!Number.isInteger(pool.cursor) || pool.cursor < 0) pool.cursor = 0;
+  const wasEmpty = runtime.queue.length === 0;
+  const prevTailTrack = wasEmpty ? null : runtime.queue[runtime.queue.length - 1];
   const items = [];
   const queuedAt = new Date().toISOString();
   while (items.length < pool.batchSize) {
@@ -809,6 +812,7 @@ export function continueFromPool(runtime, { db, random = Math.random } = {}) {
     track: runtime.queue[runtime.index],
     index: runtime.index + (runtime.queueOffset || 0),
     awaitingPlayback: true,
+    fromEmpty: wasEmpty,
   });
   return true;
 }

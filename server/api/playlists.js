@@ -65,6 +65,8 @@ export function mountPlaylistRoutes(app, deps = {}) {
   const resolveMusicTrackUrl = deps.resolveMusicTrackUrl || defaultMusicTrackUrl;
   const getRuntime = typeof deps.getRuntime === 'function' ? deps.getRuntime : () => deps.runtime || {};
   const broadcast = typeof deps.broadcast === 'function' ? deps.broadcast : () => {};
+  const onRuntimeChange = typeof deps.onRuntimeChange === 'function' ? deps.onRuntimeChange : () => {};
+  const onRuntimeUrlSync = typeof deps.onRuntimeUrlSync === 'function' ? deps.onRuntimeUrlSync : () => {};
 
   // 账号歌单列表
   app.get('/api/kugou/playlists', async (req, res) => {
@@ -138,6 +140,7 @@ export function mountPlaylistRoutes(app, deps = {}) {
           quality: 'manual_pick',
         });
       } catch { /* 播放历史记录失败不影响切单 */ }
+      onRuntimeChange();
       broadcast({ type: 'state', runtime });
       res.json({ ok: true, count: queue.length, queue });
     } catch (err) {
@@ -193,6 +196,7 @@ export function mountPlaylistRoutes(app, deps = {}) {
         quality: 'manual_pick',
       });
     } catch { /* 播放历史记录失败不影响点歌 */ }
+    onRuntimeChange();
     broadcast({ type: 'state', runtime });
     const payload = { ok: true, mode, queue: runtime.queue, index: runtime.index };
     if (!item.cover) payload.warning = COVER_MISSING_WARNING;
@@ -239,6 +243,7 @@ export function mountPlaylistRoutes(app, deps = {}) {
       if (String(req.query?.sync ?? '').trim() !== '0') {
         const runtime = getRuntime();
         const q = Array.isArray(runtime?.queue) ? runtime.queue : [];
+        let synced = false;
         for (const item of q) {
           if (
             item?.kugouId === rawIdOrHash
@@ -247,8 +252,10 @@ export function mountPlaylistRoutes(app, deps = {}) {
           ) {
             item.audioUrl = url;
             item.audioQuality = audioQuality;
+            synced = true;
           }
         }
+        if (synced) onRuntimeUrlSync();
       }
       res.json({ ok: true, url, audioQuality, provider: decoded.provider });
     } catch (err) {

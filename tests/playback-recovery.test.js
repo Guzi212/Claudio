@@ -10,6 +10,7 @@ import {
   shouldFlushPendingEnd,
   shouldIgnorePendingAnonLeader,
   shouldPrefetchNextTrack,
+  shouldRecoverEmptyQueueFromPool,
   shouldRecoverEndedTailOnSync,
   shouldSkipEndedPauseSync,
 } from '../pwa/playback-recovery.js';
@@ -411,14 +412,63 @@ describe('移动端连播预取缓存与队内自然结束判定', () => {
     })).toBe(false);
   });
 
+  it('shouldRecoverEmptyQueueFromPool 仅在桌面 leader 原本活跃播放且远端变空、续播池活跃时返回 true', () => {
+    expect(shouldRecoverEmptyQueueFromPool({
+      standalone: false,
+      isFollower: false,
+      continuePoolActive: true,
+      remoteQueueLength: 0,
+      hadActivePlayback: true,
+    })).toBe(true);
+    expect(shouldRecoverEmptyQueueFromPool({
+      standalone: true,
+      isFollower: false,
+      continuePoolActive: true,
+      remoteQueueLength: 0,
+      hadActivePlayback: true,
+    })).toBe(false);
+    expect(shouldRecoverEmptyQueueFromPool({
+      standalone: false,
+      isFollower: true,
+      continuePoolActive: true,
+      remoteQueueLength: 0,
+      hadActivePlayback: true,
+    })).toBe(false);
+    expect(shouldRecoverEmptyQueueFromPool({
+      standalone: false,
+      isFollower: false,
+      continuePoolActive: false,
+      remoteQueueLength: 0,
+      hadActivePlayback: true,
+    })).toBe(false);
+    expect(shouldRecoverEmptyQueueFromPool({
+      standalone: false,
+      isFollower: false,
+      continuePoolActive: true,
+      remoteQueueLength: 1,
+      hadActivePlayback: true,
+    })).toBe(false);
+    expect(shouldRecoverEmptyQueueFromPool({
+      standalone: false,
+      isFollower: false,
+      continuePoolActive: true,
+      remoteQueueLength: 0,
+      hadActivePlayback: false,
+    })).toBe(false);
+  });
+
   it('player.js 与 app.js 接入 WS 占位身份防护、请求复用、超时与队尾延后暂停', () => {
     const playerJs = fs.readFileSync('./pwa/views/player.js', 'utf8');
     const appJs = fs.readFileSync('./pwa/app.js', 'utf8');
     expect(appJs).toContain('applyLeader(evt.leader, { awaitingIdentify })');
     expect(appJs).toContain('sendIdentify(socket)');
     expect(playerJs).toContain('activeEndReportPromise');
+    expect(playerJs).toContain('activeEmptyRecoverPromise');
     expect(playerJs).toContain('shouldIgnorePendingAnonLeader(leader, { awaitingIdentify })');
     expect(playerJs).toContain('shouldRecoverEndedTailOnSync({');
+    expect(playerJs).toContain('shouldRecoverEmptyQueueFromPool({');
+    expect(playerJs).toContain('recoverEmptyQueueFromPool');
+    expect(playerJs).toContain('triggerServerControlContinue');
     expect(playerJs).toContain('deferTailPause');
     expect(playerJs).toContain('new AbortController()');
   });
