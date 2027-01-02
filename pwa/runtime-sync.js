@@ -1,12 +1,6 @@
 // 服务端广播的 runtime 怎么落到本地播放器。同一首正在播就别打断。
 // 自然结束不等于换歌：队列和 index 都没变时，不要因为 ended 再 load 一次。
-
-function trackKey(track) {
-  if (!track || typeof track !== 'object') return '';
-  if (track.kugouId) return `id:${track.kugouId}`;
-  if (track.audioUrl) return `url:${track.audioUrl}`;
-  return `t:${track.title || ''}\0${track.artist || ''}`;
-}
+import { trackKey } from './playback-recovery.js';
 
 function sameQueue(left, right) {
   if (!Array.isArray(left) || !Array.isArray(right) || left.length !== right.length) return false;

@@ -1,4 +1,14 @@
 import { trimPlayedHistory } from './queue-source.js';
+import {
+  resolveSqliteDb,
+  isClosedDbError,
+  isBusyDbError,
+  runSqliteWrite as execSqliteWrite,
+  findOverflowMapKeys,
+  evictOldestMapEntries,
+} from './sqlite-helpers.js';
+
+export { isBusyDbError };
 
 // 续播池：只保存主持人已经选好的歌，队列播完后按序/随机续播。
 export const CONTINUE_POOL_KEY = 'continue_pool';
@@ -22,56 +32,13 @@ export function ensureClientContinuePoolsTable(database) {
   `);
 }
 
-function resolveSqliteDb(db) {
-  if (!db || typeof db !== 'object') return null;
-  if (typeof db.exec === 'function' && typeof db.prepare === 'function') return db;
-  if (db.raw && typeof db.raw.exec === 'function' && typeof db.raw.prepare === 'function') return db.raw;
-  return null;
-}
-
-function isClosedDbError(err) {
-  const msg = String(err?.message || err || '');
-  return /not open|already closed|database.*closed|statement has been finalized/i.test(msg);
-}
-
-export function isBusyDbError(err) {
-  if (!err) return false;
-  const code = Number(err.errcode);
-  if (Number.isInteger(code)) {
-    const primary = code & 0xff;
-    if (primary === 5 || primary === 6) return true;
-  }
-  const msg = String(err?.message || err?.errstr || err || '');
-  return /database is locked|database table is locked|sqlite_busy|sqlite_locked/i.test(msg);
-}
-
 function runSqliteWrite(sqlite, store, fn, { transactional = false } = {}) {
-  if (!sqlite || store.closedDbs.has(sqlite)) {
-    return { ok: true, persisted: false, busy: false, error: null };
-  }
-  let begun = false;
-  try {
-    if (transactional) {
-      sqlite.exec('BEGIN IMMEDIATE');
-      begun = true;
-    }
-    fn();
-    if (transactional) {
-      sqlite.exec('COMMIT');
-      begun = false;
-    }
-    return { ok: true, persisted: true, busy: false, error: null };
-  } catch (err) {
-    if (begun) {
-      try { sqlite.exec('ROLLBACK'); } catch { /* ignore */ }
-    }
-    if (isClosedDbError(err)) {
-      store.closedDbs.add(sqlite);
-      return { ok: true, persisted: false, busy: false, error: null };
-    }
-    console.warn('[continue-pool] sqlite sync failed:', err?.message || err);
-    return { ok: false, persisted: false, busy: isBusyDbError(err), error: err };
-  }
+  return execSqliteWrite(sqlite, fn, {
+    transactional,
+    tag: 'continue-pool',
+    isClosed: () => store.closedDbs.has(sqlite),
+    onClosed: () => store.closedDbs.add(sqlite),
+  });
 }
 
 function getStandaloneStore(runtime) {
@@ -90,15 +57,7 @@ function getStandaloneStore(runtime) {
 }
 
 function findOverflowKeys(map, incomingKey, maxEntries = MAX_STANDALONE_CLIENTS) {
-  const projectedSize = map.has(incomingKey) ? map.size : map.size + 1;
-  if (projectedSize <= maxEntries) return [];
-  const candidates = [];
-  for (const [key, entry] of map.entries()) {
-    if (key === incomingKey) continue;
-    candidates.push({ key, ts: Number(entry?.updatedAt) || 0 });
-  }
-  candidates.sort((a, b) => a.ts - b.ts);
-  return candidates.slice(0, projectedSize - maxEntries).map(c => c.key);
+  return findOverflowMapKeys(map, incomingKey, maxEntries);
 }
 
 function clonePoolSnapshot(pool) {
@@ -133,22 +92,7 @@ function normalizeClientId(clientId) {
 }
 
 function evictOldestIfNeeded(map, maxEntries = MAX_STANDALONE_CLIENTS) {
-  const evicted = [];
-  while (map.size > maxEntries) {
-    let oldestKey = null;
-    let oldestTs = Infinity;
-    for (const [key, entry] of map.entries()) {
-      const ts = Number(entry?.updatedAt) || 0;
-      if (ts < oldestTs) {
-        oldestTs = ts;
-        oldestKey = key;
-      }
-    }
-    if (oldestKey == null) break;
-    map.delete(oldestKey);
-    evicted.push(oldestKey);
-  }
-  return evicted;
+  return evictOldestMapEntries(map, maxEntries);
 }
 
 export function continueTrackKey(track) {
@@ -671,24 +615,7 @@ export function saveContinuePool(db, pool) {
 }
 
 export function continuePoolView(runtime, { tracks = false } = {}) {
-  const pool = runtime?.continuePool;
-  if (!pool?.tracks?.length) return null;
-  const view = {
-    name: pool.name,
-    size: pool.tracks.length,
-    cursor: pool.cursor,
-    remaining: pool.tracks.length - pool.cursor,
-    loop: pool.loop,
-    shuffle: pool.shuffle,
-    batchSize: pool.batchSize,
-    source: pool.source,
-    setAt: pool.setAt,
-    lastContinuedAt: pool.lastContinuedAt,
-    continuedCount: pool.continuedCount,
-    active: pool.loop || pool.cursor < pool.tracks.length,
-  };
-  if (tracks) view.tracks = pool.tracks.map(({ title, artist }) => ({ title, artist }));
-  return view;
+  return buildPoolView(runtime?.continuePool, { tracks });
 }
 
 function avoidImmediateRepeat(tracks, prevTrack) {

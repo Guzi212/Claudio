@@ -3,14 +3,14 @@
 export const MAX_CONSECUTIVE_AUTO_FAILURES = 3;
 export const PREFETCH_URL_TTL_MS = 30 * 60 * 1000;
 
-function defaultTrackKey(track) {
+export function trackKey(track) {
   if (!track || typeof track !== 'object') return '';
   if (track.kugouId) return `id:${track.kugouId}`;
   if (track.audioUrl) return `url:${track.audioUrl}`;
   return `t:${track.title || ''}\0${track.artist || ''}`;
 }
 
-function resolvableId(track) {
+export function trackResolvableId(track) {
   if (!track || typeof track !== 'object' || track.isTts) return '';
   return String(track.kugouId || track.id || '').trim();
 }
@@ -33,7 +33,7 @@ export function peekCachedTrackSrc(track, {
   const url = typeof track.audioUrl === 'string' ? track.audioUrl.trim() : '';
   if (!url) return null;
   let fetchedAt = Number.isFinite(Number(track._audioFetchedAt)) ? Number(track._audioFetchedAt) : NaN;
-  if (!Number.isFinite(fetchedAt) && resolvableId(track) && typeof track.queuedAt === 'string' && track.queuedAt.trim()) {
+  if (!Number.isFinite(fetchedAt) && trackResolvableId(track) && typeof track.queuedAt === 'string' && track.queuedAt.trim()) {
     const parsed = Date.parse(track.queuedAt);
     if (Number.isFinite(parsed)) fetchedAt = parsed;
   }
@@ -55,7 +55,7 @@ export function shouldPrefetchNextTrack({
   if (isFollower) return false;
   if (!Number.isInteger(index) || index < 0 || index + 1 >= queueLength) return false;
   if (!nextTrack || nextTrack.isTts) return false;
-  if (!resolvableId(nextTrack)) return false;
+  if (!trackResolvableId(nextTrack)) return false;
   return peekCachedTrackSrc(nextTrack, { compact, now, ttlMs }) === null;
 }
 
@@ -95,8 +95,8 @@ export function collectExcludeTrackIds(queue, max = 200) {
   for (let i = queue.length - 1; i >= 0 && ids.length < limit; i -= 1) {
     const track = queue[i];
     if (!track || track.isTts) continue;
-    const rawId = resolvableId(track);
-    const key = rawId || defaultTrackKey(track);
+    const rawId = trackResolvableId(track);
+    const key = rawId || trackKey(track);
     if (!key || seen.has(key)) continue;
     seen.add(key);
     ids.push(key);
@@ -225,7 +225,7 @@ export function shouldRecoverEndedTailOnSync({
   prevAbsoluteIndex = -1,
   prevTrackKey = '',
   remote = null,
-} = {}, trackKeyFn = defaultTrackKey) {
+} = {}, trackKeyFn = trackKey) {
   if (standalone || isFollower || !continuePoolActive || !audioEnded || !audioBound) return false;
   if (!prevTrackKey || !remote || !Array.isArray(remote.queue) || !remote.queue.length) return false;
   const rawIdx = Number.isFinite(remote.index) ? remote.index : 0;
@@ -256,7 +256,7 @@ export function shouldRecoverEmptyQueueFromPool({
 }
 
 // WS 重连后核对是否有未送达的队尾结束上报：服务端仍停在同一首队尾曲目时补报一次。
-export function shouldFlushPendingEnd(pending, remote, trackKeyFn = defaultTrackKey) {
+export function shouldFlushPendingEnd(pending, remote, trackKeyFn = trackKey) {
   if (!pending || !remote || !Array.isArray(remote.queue) || !remote.queue.length) return false;
   const idx = Number.isFinite(remote.index) ? remote.index : 0;
   if (idx < remote.queue.length - 1) return false;

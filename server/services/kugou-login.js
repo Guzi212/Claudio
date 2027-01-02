@@ -13,9 +13,14 @@ import { DEFAULT_KUGOU_API_BASE } from '../kugou-api-base.js';
 import {
   clearRenewFailure,
   clearTransientRenewFailure,
+  computeRefreshTickMs,
+  createAutoRefreshController,
   extractErrorMessage,
+  hasRefreshIntervalElapsed,
   isTransientUpstreamError,
+  parseRefreshIntervalMs,
   recordRenewFailure,
+  resolveCookieProbeState,
 } from './renew-status.js';
 
 const BASE = process.env.KUGOU_API_BASE || DEFAULT_KUGOU_API_BASE;
@@ -31,9 +36,6 @@ const TOKEN_PATH = '/login/token';         // 续期 token / t1 / vip_*
 export const COOKIE_PREF = 'kugou_cookie';
 export const REFRESHED_AT_PREF = 'kugou_token_refreshed_at';
 
-const MAX_TRANSIENT_RETRIES = 2;
-const DEFAULT_RETRY_DELAY_MS = 15_000;
-
 /**
  * 续期间隔（毫秒）。默认 24h，可用 KUGOU_REFRESH_INTERVAL_HOURS 覆盖。
  *
@@ -42,15 +44,7 @@ const DEFAULT_RETRY_DELAY_MS = 15_000;
  * 所以这里只在「距上次成功续期超过间隔」时才真正调 /login/token。
  */
 export function refreshIntervalMs() {
-  const h = Number(process.env.KUGOU_REFRESH_INTERVAL_HOURS);
-  const hours = Number.isFinite(h) && h > 0 ? h : 24;
-  return hours * 60 * 60 * 1000;
-}
-
-/** 后台巡检间隔：仅为「到点后能及时续期」，巡检本身不联网，不增加登录频率。 */
-function tickMs() {
-  const interval = refreshIntervalMs();
-  return Math.max(5 * 60 * 1000, Math.min(interval / 4, 6 * 60 * 60 * 1000));
+  return parseRefreshIntervalMs(process.env.KUGOU_REFRESH_INTERVAL_HOURS);
 }
 
 // ────────────────────────────────────────────────────────
@@ -93,23 +87,8 @@ async function probeCookie(cookie, { httpGet = httpGetFull } = {}) {
   }
 }
 
-async function isCookieAlive(cookie, opts) {
-  return (await probeCookie(cookie, opts)) === 'alive';
-}
-
-async function resolveProbeState(cookie, { isAlive = null, httpGet = httpGetFull } = {}) {
-  if (typeof isAlive !== 'function') {
-    return probeCookie(cookie, { httpGet });
-  }
-  try {
-    const verdict = await isAlive(cookie);
-    if (verdict === 'alive' || verdict === 'invalid' || verdict === 'unreachable') {
-      return verdict;
-    }
-    return verdict ? 'alive' : 'invalid';
-  } catch (err) {
-    return isTransientUpstreamError(err) ? 'unreachable' : 'invalid';
-  }
+function resolveProbeState(cookie, { isAlive = null, httpGet = httpGetFull } = {}) {
+  return resolveCookieProbeState(cookie, { isAlive, probe: probeCookie, httpGet });
 }
 
 function pickCookieFromResponse(res) {
@@ -218,9 +197,7 @@ export async function renewToken(cookie, { httpGet = httpGetFull, db = dbApi, no
 
 /** 距上次成功续期是否已超过间隔（从未续期过 → true）。 */
 export function needsRenew({ db = dbApi, now = Date.now(), intervalMs = refreshIntervalMs() } = {}) {
-  const last = Number(db.getPref(REFRESHED_AT_PREF)) || 0;
-  if (!last) return true;
-  return now - last >= intervalMs;
+  return hasRefreshIntervalElapsed(REFRESHED_AT_PREF, { db, now, intervalMs });
 }
 
 async function maybeRenew(cookie, { httpGet, db, now }) {
@@ -382,82 +359,16 @@ export async function runRefreshTick({ db = dbApi, httpGet = httpGetFull, isAliv
   return r;
 }
 
-let refreshTimer = null;
-let retryTimer = null;
-let refreshGeneration = 0;
+const autoRefresh = createAutoRefreshController({
+  tag: 'kugou-login',
+  getTickMs: () => computeRefreshTickMs(refreshIntervalMs()),
+  ensureLogin,
+  runRefreshTick,
+});
 
 /** 挂后台续期定时器（不阻止进程退出），瞬时连接失败时最多短延迟重试 2 次。 */
-export function startAutoRefresh(opts = {}) {
-  stopAutoRefresh();
-  const gen = refreshGeneration;
-  const {
-    initialRetry = false,
-    retryDelayMs = DEFAULT_RETRY_DELAY_MS,
-    ...tickOpts
-  } = opts;
-  const delayMs = Number.isFinite(Number(retryDelayMs)) && Number(retryDelayMs) > 0
-    ? Number(retryDelayMs)
-    : DEFAULT_RETRY_DELAY_MS;
-  let transientRetries = 0;
-
-  const scheduleRetry = mode => {
-    if (gen !== refreshGeneration || transientRetries >= MAX_TRANSIENT_RETRIES) return;
-    if (retryTimer) clearTimeout(retryTimer);
-    transientRetries += 1;
-    retryTimer = setTimeout(() => {
-      retryTimer = null;
-      if (gen !== refreshGeneration) return;
-      const run = mode === 'ensure' ? ensureLogin(tickOpts) : runRefreshTick(tickOpts);
-      run
-        .then(res => {
-          if (gen !== refreshGeneration) return;
-          if (res?.transient) {
-            scheduleRetry(mode);
-          } else {
-            transientRetries = 0;
-          }
-        })
-        .catch(err => {
-          console.warn('[kugou-login] 短延迟重试异常：', extractErrorMessage(err));
-        });
-    }, delayMs);
-    if (typeof retryTimer.unref === 'function') retryTimer.unref();
-  };
-
-  refreshTimer = setInterval(() => {
-    if (gen !== refreshGeneration) return;
-    runRefreshTick(tickOpts)
-      .then(res => {
-        if (gen !== refreshGeneration) return;
-        if (res?.transient) {
-          scheduleRetry('tick');
-        } else {
-          transientRetries = 0;
-        }
-      })
-      .catch(err => {
-        console.warn('[kugou-login] 巡检异常：', extractErrorMessage(err));
-      });
-  }, tickMs());
-  if (typeof refreshTimer.unref === 'function') refreshTimer.unref();
-
-  if (initialRetry) {
-    scheduleRetry('ensure');
-  }
-  return refreshTimer;
-}
-
-export function stopAutoRefresh() {
-  refreshGeneration += 1;
-  if (refreshTimer) {
-    clearInterval(refreshTimer);
-    refreshTimer = null;
-  }
-  if (retryTimer) {
-    clearTimeout(retryTimer);
-    retryTimer = null;
-  }
-}
+export const startAutoRefresh = autoRefresh.startAutoRefresh;
+export const stopAutoRefresh = autoRefresh.stopAutoRefresh;
 
 export default {
   ensureLogin,

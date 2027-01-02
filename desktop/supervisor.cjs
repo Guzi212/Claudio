@@ -124,114 +124,113 @@ function createSupervisor({
   const claudioUrl = `http://127.0.0.1:${port}`;
   const healthUrl = `${claudioUrl}/api/health`;
 
-  async function ensureKugou() {
-    if (skipKugou) return { started: false, skipped: true };
-    if (await isHttpReachable(kugouApiBase, { fetchImpl })) {
+  async function ensureUpstream({
+    skip,
+    baseUrl,
+    probeUrl = baseUrl,
+    isPresent,
+    label,
+    timeoutMs = DEFAULT_UPSTREAM_WAIT_MS,
+    warnOnTimeout = false,
+    buildSpawn,
+  }) {
+    if (skip || !baseUrl) return { started: false, skipped: true };
+    if (await isHttpReachable(probeUrl, { fetchImpl })) {
       return { started: false, reused: true };
     }
-    const kugouPort = localApiPort(kugouApiBase);
-    if (!kugouPort) {
+    const apiPort = localApiPort(baseUrl);
+    if (!apiPort) {
       return { started: false, remote: true };
     }
-    if (!existsSyncImpl(path.join(kugouApiDir, 'package.json'))) {
+    if (!isPresent()) {
       return { started: false, missingDir: true };
     }
-    // 剥掉宿主代理 env（如 Clash socks5:// ALL_PROXY），防止 KuGouMusicApi 的 axios
-    // 在 /login/token 等 HTTP 接口触发 ERR_ASSERTION；显式 KUGOU_PROXY 仍通过 KUGOU_API_PROXY 透传。
-    const kugouEnv = {
-      ...cleanChildEnv(env, { stripProxy: true }),
-      PORT: String(kugouPort),
-      HOST: '127.0.0.1',
-      ...(kugouProxy ? { KUGOU_API_PROXY: kugouProxy } : {}),
-    };
-    const cmd = platform === 'win32' ? 'npm.cmd start' : 'npm';
-    const args = platform === 'win32' ? [] : ['start'];
-    log(`[desktop] starting KuGouMusicApi on :${kugouPort}`);
-    const child = spawnImpl(cmd, args, {
-      cwd: kugouApiDir,
-      env: kugouEnv,
-      shell: platform === 'win32',
+    const spec = buildSpawn(apiPort);
+    log(`[desktop] starting ${label} on :${apiPort}`);
+    const child = spawnImpl(spec.cmd, spec.args, {
+      cwd: spec.cwd,
+      env: spec.env,
+      shell: spec.shell,
       windowsHide: true,
       stdio: 'ignore',
     });
     ownedChildren.push(child);
-    const ready = await waitForHttp(kugouApiBase, { timeoutMs: 12_000, fetchImpl, sleepImpl });
+    const ready = await waitForHttp(probeUrl, { timeoutMs, fetchImpl, sleepImpl });
+    if (!ready && warnOnTimeout) {
+      log(`[desktop] ${label} did not respond at ${probeUrl} in time (continuing)`);
+    }
     return { started: true, ready };
   }
 
-  async function ensureNetease() {
-    if (skipNetease || !neteaseApiBase) return { started: false, skipped: true };
-    if (await isHttpReachable(neteaseApiBase, { fetchImpl })) {
-      return { started: false, reused: true };
-    }
-    const neteasePort = localApiPort(neteaseApiBase);
-    if (!neteasePort) {
-      return { started: false, remote: true };
-    }
-    if (!existsSyncImpl(path.join(neteaseApiDir, 'package.json'))) {
-      return { started: false, missingDir: true };
-    }
-    const neteaseEnv = {
-      ...cleanChildEnv(env),
-      PORT: String(neteasePort),
-      HOST: '127.0.0.1',
-      ENABLE_GENERAL_UNBLOCK: 'false',
-    };
-    const cmd = platform === 'win32' ? 'npm.cmd start' : 'npm';
-    const args = platform === 'win32' ? [] : ['start'];
-    log(`[desktop] starting NeteaseApi on :${neteasePort}`);
-    const child = spawnImpl(cmd, args, {
-      cwd: neteaseApiDir,
-      env: neteaseEnv,
+  function npmStartSpec(cwd, childEnv) {
+    return {
+      cmd: platform === 'win32' ? 'npm.cmd start' : 'npm',
+      args: platform === 'win32' ? [] : ['start'],
+      cwd,
+      env: childEnv,
       shell: platform === 'win32',
-      windowsHide: true,
-      stdio: 'ignore',
-    });
-    ownedChildren.push(child);
-    const ready = await waitForHttp(neteaseApiBase, { timeoutMs: DEFAULT_UPSTREAM_WAIT_MS, fetchImpl, sleepImpl });
-    if (!ready) {
-      log(`[desktop] NeteaseApi did not respond at ${neteaseApiBase} in time (continuing)`);
-    }
-    return { started: true, ready };
+    };
   }
 
-  async function ensureQq() {
-    if (skipQq || !qqApiBase) return { started: false, skipped: true };
-    const qqHealthUrl = `${qqApiBase.replace(/\/+$/, '')}/health`;
-    if (await isHttpReachable(qqHealthUrl, { fetchImpl })) {
-      return { started: false, reused: true };
-    }
-    const qqPort = localApiPort(qqApiBase);
-    if (!qqPort) {
-      return { started: false, remote: true };
-    }
+  function ensureKugou() {
+    return ensureUpstream({
+      skip: skipKugou,
+      baseUrl: kugouApiBase,
+      isPresent: () => existsSyncImpl(path.join(kugouApiDir, 'package.json')),
+      label: 'KuGouMusicApi',
+      timeoutMs: 12_000,
+      // 剥掉宿主代理 env（如 Clash socks5:// ALL_PROXY），防止 KuGouMusicApi 的 axios
+      // 在 /login/token 等 HTTP 接口触发 ERR_ASSERTION；显式 KUGOU_PROXY 仍通过 KUGOU_API_PROXY 透传。
+      buildSpawn: kugouPort => npmStartSpec(kugouApiDir, {
+        ...cleanChildEnv(env, { stripProxy: true }),
+        PORT: String(kugouPort),
+        HOST: '127.0.0.1',
+        ...(kugouProxy ? { KUGOU_API_PROXY: kugouProxy } : {}),
+      }),
+    });
+  }
+
+  function ensureNetease() {
+    return ensureUpstream({
+      skip: skipNetease,
+      baseUrl: neteaseApiBase,
+      isPresent: () => existsSyncImpl(path.join(neteaseApiDir, 'package.json')),
+      label: 'NeteaseApi',
+      warnOnTimeout: true,
+      buildSpawn: neteasePort => npmStartSpec(neteaseApiDir, {
+        ...cleanChildEnv(env),
+        PORT: String(neteasePort),
+        HOST: '127.0.0.1',
+        ENABLE_GENERAL_UNBLOCK: 'false',
+      }),
+    });
+  }
+
+  function ensureQq() {
     const qqServerScript = path.join(projectRoot, 'scripts', 'qq-music-server.py');
-    if (!existsSyncImpl(qqApiDir) || !existsSyncImpl(qqServerScript)) {
-      return { started: false, missingDir: true };
-    }
-    // 剥掉宿主代理 env（如 Clash socks5），防止底层 niquests 缺 socks 依赖或触发腾讯风控。
-    const qqEnv = {
-      ...cleanChildEnv(env, { stripProxy: true }),
-      PORT: String(qqPort),
-      HOST: '127.0.0.1',
-      QQ_API_DIR: qqApiDir,
-      PYTHONDONTWRITEBYTECODE: '1',
-    };
-    const pythonCmd = resolveQqPython(qqApiDir, platform, existsSyncImpl);
-    log(`[desktop] starting QQMusicApi wrapper on :${qqPort}`);
-    const child = spawnImpl(pythonCmd, [qqServerScript], {
-      cwd: projectRoot,
-      env: qqEnv,
-      shell: false,
-      windowsHide: true,
-      stdio: 'ignore',
+    const qqHealthUrl = qqApiBase ? `${qqApiBase.replace(/\/+$/, '')}/health` : '';
+    return ensureUpstream({
+      skip: skipQq,
+      baseUrl: qqApiBase,
+      probeUrl: qqHealthUrl,
+      isPresent: () => existsSyncImpl(qqApiDir) && existsSyncImpl(qqServerScript),
+      label: 'QQMusicApi wrapper',
+      warnOnTimeout: true,
+      // 剥掉宿主代理 env（如 Clash socks5），防止底层 niquests 缺 socks 依赖或触发腾讯风控。
+      buildSpawn: qqPort => ({
+        cmd: resolveQqPython(qqApiDir, platform, existsSyncImpl),
+        args: [qqServerScript],
+        cwd: projectRoot,
+        shell: false,
+        env: {
+          ...cleanChildEnv(env, { stripProxy: true }),
+          PORT: String(qqPort),
+          HOST: '127.0.0.1',
+          QQ_API_DIR: qqApiDir,
+          PYTHONDONTWRITEBYTECODE: '1',
+        },
+      }),
     });
-    ownedChildren.push(child);
-    const ready = await waitForHttp(qqHealthUrl, { timeoutMs: DEFAULT_UPSTREAM_WAIT_MS, fetchImpl, sleepImpl });
-    if (!ready) {
-      log(`[desktop] QQMusicApi wrapper did not respond at ${qqHealthUrl} in time (continuing)`);
-    }
-    return { started: true, ready };
   }
 
   async function ensureClaudio() {

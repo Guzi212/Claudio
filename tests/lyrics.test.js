@@ -193,4 +193,52 @@ describe('parseLRC · LRC 解析器', () => {
       dom.restore();
     }
   });
+
+  it('当前行与邻近行同步标记 active / near 景深类，且手动滚动冷却期内暂避自动拉回', async () => {
+    const dom = lyricDom();
+    const scrollListeners = {};
+    dom.container.addEventListener = (type, fn) => { scrollListeners[type] = fn; };
+    const classes = new WeakMap();
+    const origCreate = globalThis.document.createElement;
+    globalThis.document.createElement = () => {
+      const node = origCreate();
+      const set = new Set();
+      classes.set(node, set);
+      node.classList = {
+        add: c => set.add(c),
+        remove: c => set.delete(c),
+        contains: c => set.has(c),
+      };
+      return node;
+    };
+    vi.stubGlobal('fetch', async () => ({
+      ok: true,
+      json: async () => ({ lyric: '[00:00]第一行\n[00:05]第二行\n[00:10]第三行\n[00:15]第四行' }),
+    }));
+    try {
+      const lyrics = init({ audio: dom.audio, container: dom.container });
+      await lyrics.loadLyric({ kugouId: 'song-depth' });
+      dom.audio.currentTime = 5;
+      dom.audio.listeners.timeupdate();
+      expect(dom.container.children[1].classList.contains('active')).toBe(true);
+      expect(dom.container.children[0].classList.contains('near')).toBe(true);
+      expect(dom.container.children[2].classList.contains('near')).toBe(true);
+      expect(dom.container.children[3].classList.contains('near')).toBe(false);
+
+      // 用户手动滚轮浏览歌词：冷却期内换行只更新高亮类，不强行改 scrollTop；seek 后立即恢复居中
+      dom.container.scrollTop = 12;
+      scrollListeners.wheel?.();
+      await new Promise(r => setTimeout(r, 130));
+      dom.audio.currentTime = 10;
+      dom.audio.listeners.timeupdate();
+      expect(dom.container.children[2].classList.contains('active')).toBe(true);
+      expect(dom.container.scrollTop).toBe(12);
+
+      dom.audio.listeners.seeked();
+      expect(dom.container.scrollTop).toBe(49);
+    } finally {
+      vi.unstubAllGlobals();
+      dom.restore();
+    }
+  });
 });

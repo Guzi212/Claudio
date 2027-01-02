@@ -1,13 +1,6 @@
-// 歌词面板 · LRC 解析 + 当前行高亮滚动
-//
-// 用法（W2 接入）：
-//   import { init } from '/components/lyrics.js';
-//   init({ audio, container, getCurrentTrack });
-//
-// 兜底：如果 W2 没有显式调 init，DOMContentLoaded 时会自动找
-// #lyrics-panel + #audio 并监听 window 上的 'claudio:trackchange' 事件。
-
+// 歌词面板 · LRC 解析 + 当前行/邻近行景深高亮 + 手动滚动暂避
 const META_TAGS = new Set(['ti', 'ar', 'al', 'by', 'offset', 're', 've', 'au', 'la']);
+const MANUAL_SCROLL_PAUSE_MS = 3000;
 
 export function parseLRC(text) {
   if (typeof text !== 'string' || !text) return [];
@@ -53,17 +46,28 @@ export function init({ audio, container, getCurrentTrack } = {}) {
   initialized = true;
 
   let lines = [];
+  let lineEls = [];
   let activeIdx = -1;
   let currentHash = null;
   let lastUpdateAt = 0;
   let externalTime = null;
   let userExpanded = true;
+  let manualScrollUntil = 0;
+
+  const noteManualScroll = () => {
+    manualScrollUntil = Date.now() + MANUAL_SCROLL_PAUSE_MS;
+  };
+  container.addEventListener?.('wheel', noteManualScroll, { passive: true });
+  container.addEventListener?.('touchmove', noteManualScroll, { passive: true });
+  container.addEventListener?.('pointerdown', noteManualScroll, { passive: true });
+
   const toggle = document.getElementById('lyrics-toggle');
   if (toggle) {
     toggle.hidden = true;
     toggle.setAttribute('aria-expanded', 'true');
     toggle.addEventListener('click', () => {
       userExpanded = !userExpanded;
+      manualScrollUntil = 0;
       syncVisibility();
       if (userExpanded) updateHighlight({ recenter: true });
     });
@@ -76,16 +80,14 @@ export function init({ audio, container, getCurrentTrack } = {}) {
       toggle.setAttribute('aria-expanded', String(userExpanded));
       toggle.textContent = userExpanded ? '收起歌词' : '歌词';
     }
-    setHidden(!hasLyrics || !userExpanded);
-  }
-
-  function setHidden(hidden) {
-    container.classList.toggle('hidden', !!hidden);
+    container.classList.toggle('hidden', !hasLyrics || !userExpanded);
   }
 
   function clearLyrics() {
     lines = [];
+    lineEls = [];
     activeIdx = -1;
+    manualScrollUntil = 0;
     container.textContent = '';
     syncVisibility();
   }
@@ -116,7 +118,6 @@ export function init({ audio, container, getCurrentTrack } = {}) {
       lrcText = '';
     }
 
-    // 防止竞态：fetch 期间又切歌了
     if (hash !== currentHash) return;
 
     lines = parseLRC(lrcText);
@@ -125,6 +126,8 @@ export function init({ audio, container, getCurrentTrack } = {}) {
 
   function renderLines() {
     container.textContent = '';
+    lineEls = [];
+    manualScrollUntil = 0;
     if (!lines.length) {
       syncVisibility();
       return;
@@ -135,7 +138,8 @@ export function init({ audio, container, getCurrentTrack } = {}) {
       const div = document.createElement('div');
       div.className = 'lyric-line';
       div.dataset.idx = String(i);
-      div.textContent = lines[i].text || ' ';
+      div.textContent = lines[i].text || '\u00a0';
+      lineEls.push(div);
       frag.appendChild(div);
     }
     container.appendChild(frag);
@@ -151,11 +155,25 @@ export function init({ audio, container, getCurrentTrack } = {}) {
     container.scrollTop = Math.max(0, top);
   }
 
+  function applyDepthClasses(prevIdx, nextIdx) {
+    const touched = [prevIdx - 1, prevIdx, prevIdx + 1];
+    for (const i of touched) {
+      if (i >= 0 && lineEls[i]) {
+        lineEls[i].classList.remove('active');
+        lineEls[i].classList.remove('near');
+      }
+    }
+    if (nextIdx >= 0 && lineEls[nextIdx]) {
+      lineEls[nextIdx].classList.add('active');
+      if (nextIdx > 0 && lineEls[nextIdx - 1]) lineEls[nextIdx - 1].classList.add('near');
+      if (nextIdx + 1 < lineEls.length && lineEls[nextIdx + 1]) lineEls[nextIdx + 1].classList.add('near');
+    }
+  }
+
   function updateHighlight({ recenter = false } = {}) {
     if (!lines.length) return;
     const now = Number.isFinite(externalTime) ? externalTime : (audio.currentTime || 0);
 
-    // 线性查找：歌词行数通常 < 200，简单且 cache-friendly
     let idx = -1;
     for (let i = 0; i < lines.length; i++) {
       if (lines[i].time <= now) idx = i;
@@ -163,12 +181,13 @@ export function init({ audio, container, getCurrentTrack } = {}) {
     }
 
     if (idx === activeIdx && !recenter) return;
-    const els = container.querySelectorAll('.lyric-line');
-    if (activeIdx >= 0 && els[activeIdx]) els[activeIdx].classList.remove('active');
+    if (!lineEls.length) lineEls = Array.from(container.querySelectorAll('.lyric-line'));
+    applyDepthClasses(activeIdx, idx);
     activeIdx = idx;
-    if (idx >= 0 && els[idx]) {
-      els[idx].classList.add('active');
-      if (userExpanded) centerLine(els[idx]);
+    if (idx >= 0 && lineEls[idx] && userExpanded) {
+      if (recenter || Date.now() >= manualScrollUntil) {
+        centerLine(lineEls[idx]);
+      }
     }
   }
 
@@ -188,6 +207,7 @@ export function init({ audio, container, getCurrentTrack } = {}) {
 
   audio.addEventListener('seeked', () => {
     externalTime = null;
+    manualScrollUntil = 0;
     updateHighlight({ recenter: true });
   });
 
@@ -206,7 +226,6 @@ export function init({ audio, container, getCurrentTrack } = {}) {
   return { loadLyric, refresh: renderLines, setExternalTime };
 }
 
-// ──── 兜底：DOMContentLoaded 自动 attach（W2 没显式接入时生效）────
 if (typeof window !== 'undefined' && typeof document !== 'undefined') {
   const tryAuto = () => {
     if (initialized) return;

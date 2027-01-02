@@ -1,5 +1,5 @@
 // Profile 视图 · 动态情境画像 + 记忆条目 + taste.md/routines.md + 酷狗导入 + 未匹配列表
-import { showAlert, toast } from './ui.js';
+import { showAlert, toast, withBusyButton } from './ui.js';
 
 let tasteEditor, routinesEditor, btnSave, btnMemoryRefresh;
 let memoryConfidence, contextPills, traitForm, traitInput, traitList;
@@ -217,24 +217,20 @@ async function load(force = false) {
   }
 }
 
-async function save() {
-  btnSave.disabled = true;
-  const original = btnSave.textContent;
-  btnSave.textContent = '保存中…';
-  try {
-    const r = await fetch('/api/taste', {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ taste: tasteEditor.value, routines: routinesEditor.value }),
-    });
-    if (!r.ok) throw new Error(`HTTP ${r.status}`);
-    toast('已保存');
-  } catch (err) {
-    showAlert(`保存失败：${err.message}`);
-  } finally {
-    btnSave.textContent = original;
-    btnSave.disabled = false;
-  }
+function save() {
+  return withBusyButton(btnSave, '保存中…', async () => {
+    try {
+      const r = await fetch('/api/taste', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ taste: tasteEditor.value, routines: routinesEditor.value }),
+      });
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      toast('已保存');
+    } catch (err) {
+      showAlert(`保存失败：${err.message}`);
+    }
+  });
 }
 
 async function runImport() {

@@ -59,10 +59,12 @@ export function applyScene(runtime, sceneId, { db = null, now = Date.now() } = {
     updatedAt: id === 'auto' ? null : new Date(now).toISOString(),
   };
   if (runtime && typeof runtime === 'object') runtime.scene = next;
-  if (db?.setPref) {
-    if (id === 'auto' && db.delPref) db.delPref(SCENE_PREF_KEY);
-    else db.setPref(SCENE_PREF_KEY, JSON.stringify(next));
-  }
+  try {
+    if (db?.setPref) {
+      if (id === 'auto' && db.delPref) db.delPref(SCENE_PREF_KEY);
+      else db.setPref(SCENE_PREF_KEY, JSON.stringify(next));
+    }
+  } catch { /* 场景落盘失败不影响控制 */ }
   return { ok: true, scene: next };
 }
 
@@ -137,13 +139,17 @@ export function playbackStatus(
   };
 }
 
-function restartFromStart(runtime) {
-  // 重播从当前保留队列的第 0 首开始，即裁剪后最早保留的历史曲目。
-  runtime.index = 0;
+function resetTrackProgress(runtime) {
+  runtime.trackEnded = false;
   runtime.currentTime = 0;
   runtime.duration = 0;
   runtime.paused = false;
-  runtime.trackEnded = false;
+}
+
+function restartFromStart(runtime) {
+  // 重播从当前保留队列的第 0 首开始，即裁剪后最早保留的历史曲目。
+  runtime.index = 0;
+  resetTrackProgress(runtime);
 }
 
 function trackOf(queue, index) {
@@ -170,16 +176,43 @@ export function applyControl(runtime, { command, arg, value, db } = {}) {
     return playbackStatus(runtime);
   };
 
+  const resumeEmptyOrFinished = command => {
+    if (!queue.length) {
+      if (continueFromPool(runtime, { db })) {
+        return {
+          ...base(),
+          command,
+          continued: true,
+          say: `▶ ${runtime.queue[runtime.index]?.title || ''}`,
+          feedback: null,
+        };
+      }
+      runtime.paused = true;
+      return { ...base(), command, say: '队列是空的', feedback: null };
+    }
+    if (queueFinished(runtime)) {
+      if (continueFromPool(runtime, { db })) {
+        return {
+          ...base(),
+          command,
+          continued: true,
+          say: `▶ ${runtime.queue[runtime.index]?.title || ''}`,
+          feedback: null,
+        };
+      }
+      restartFromStart(runtime);
+      return { ...base(), command, say: `▶ ${queue[0]?.title || ''}`, feedback: null };
+    }
+    return null;
+  };
+
   switch (cmd) {
     case 'skip':
     case 'next': {
       const skipped = trackOf(queue, runtime.index);
       if (queue.length && runtime.index < queue.length - 1) {
         runtime.index += 1;
-        runtime.trackEnded = false;
-        runtime.currentTime = 0;
-        runtime.duration = 0;
-        runtime.paused = false;
+        resetTrackProgress(runtime);
         return {
           ...base(),
           command: 'next',
@@ -208,10 +241,7 @@ export function applyControl(runtime, { command, arg, value, db } = {}) {
     case 'back': {
       if (runtime.index > 0) {
         runtime.index -= 1;
-        runtime.trackEnded = false;
-        runtime.currentTime = 0;
-        runtime.duration = 0;
-        runtime.paused = false;
+        resetTrackProgress(runtime);
       }
       return {
         ...base(),
@@ -224,63 +254,16 @@ export function applyControl(runtime, { command, arg, value, db } = {}) {
       runtime.paused = true;
       return { ...base(), command: 'pause', say: '⏸ 暂停', feedback: null };
     case 'play':
-    case 'resume':
-      if (!queue.length) {
-        if (continueFromPool(runtime, { db })) {
-          return {
-            ...base(),
-            command: 'play',
-            continued: true,
-            say: `▶ ${runtime.queue[runtime.index]?.title || ''}`,
-            feedback: null,
-          };
-        }
-        runtime.paused = true;
-        return { ...base(), command: 'play', say: '队列是空的', feedback: null };
-      }
-      if (queueFinished(runtime)) {
-        if (continueFromPool(runtime, { db })) {
-          return {
-            ...base(),
-            command: 'play',
-            continued: true,
-            say: `▶ ${runtime.queue[runtime.index]?.title || ''}`,
-            feedback: null,
-          };
-        }
-        restartFromStart(runtime);
-        return { ...base(), command: 'play', say: `▶ ${queue[0]?.title || ''}`, feedback: null };
-      }
+    case 'resume': {
+      const recovered = resumeEmptyOrFinished('play');
+      if (recovered) return recovered;
       runtime.paused = false;
       runtime.trackEnded = false;
       return { ...base(), command: 'play', say: '▶ 继续', feedback: null };
+    }
     case 'toggle': {
-      if (!queue.length) {
-        if (continueFromPool(runtime, { db })) {
-          return {
-            ...base(),
-            command: 'toggle',
-            continued: true,
-            say: `▶ ${runtime.queue[runtime.index]?.title || ''}`,
-            feedback: null,
-          };
-        }
-        runtime.paused = true;
-        return { ...base(), command: 'toggle', say: '队列是空的', feedback: null };
-      }
-      if (queueFinished(runtime)) {
-        if (continueFromPool(runtime, { db })) {
-          return {
-            ...base(),
-            command: 'toggle',
-            continued: true,
-            say: `▶ ${runtime.queue[runtime.index]?.title || ''}`,
-            feedback: null,
-          };
-        }
-        restartFromStart(runtime);
-        return { ...base(), command: 'toggle', say: `▶ ${queue[0]?.title || ''}`, feedback: null };
-      }
+      const recovered = resumeEmptyOrFinished('toggle');
+      if (recovered) return recovered;
       if (runtime.paused) {
         runtime.paused = false;
         runtime.trackEnded = false;
@@ -310,10 +293,7 @@ export function applyControl(runtime, { command, arg, value, db } = {}) {
         return { ok: false, status: 400, error: '队列是空的', command: 'jump' };
       }
       runtime.index = Math.max(0, Math.min(Math.trunc(idx), queue.length - 1));
-      runtime.trackEnded = false;
-      runtime.currentTime = 0;
-      runtime.duration = 0;
-      runtime.paused = false;
+      resetTrackProgress(runtime);
       return {
         ...base(),
         command: 'jump',
@@ -348,7 +328,7 @@ export function applyControl(runtime, { command, arg, value, db } = {}) {
       };
     case 'scene': {
       const raw = value != null && value !== '' ? value : arg;
-      const applied = applyScene(runtime, raw);
+      const applied = applyScene(runtime, raw, { db });
       if (!applied.ok) {
         return { ok: false, status: 400, error: applied.error, command: 'scene' };
       }

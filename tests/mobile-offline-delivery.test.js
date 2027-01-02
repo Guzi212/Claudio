@@ -1698,7 +1698,10 @@ describe('手机端 PWA 静音保活、Media Session 隔离与 sessionStorage cl
   });
 
   it('player.js 与 app.js 具备点歌保活交棒、切回前台探活及防止 /api/now 覆盖手机补发队列的护栏', () => {
-    const playerSrc = fs.readFileSync('./pwa/views/player.js', 'utf8');
+    const playerSrc = [
+      fs.readFileSync('./pwa/views/player.js', 'utf8'),
+      fs.readFileSync('./pwa/player-host.js', 'utf8'),
+    ].join('\n');
     const appSrc = fs.readFileSync('./pwa/app.js', 'utf8');
     expect(playerSrc).toContain('waitKeepalive.start()');
     expect(playerSrc).toContain('waitKeepalive.stop({ pause: false })');

@@ -12,7 +12,7 @@ import {
 } from './views/player.js';
 import { getClientId } from './client-id.js';
 import { setWantsPlaybackHere } from './leader-claim.js';
-import { detectStandaloneMobile } from './mobile-mode.js';
+import { detectStandaloneMobile, detectClientKind } from './mobile-mode.js';
 import { installMediaSession } from './media-session.js';
 import { initPlaylists } from './views/playlists.js';
 import { initProfile } from './views/profile.js';
@@ -29,11 +29,7 @@ let mediaSession = { noteRuntime() {} };
 
 export { applyTheme };
 
-export { detectStandaloneMobile };
-
-export function detectClientKind(win = globalThis.window) {
-  return win?.claudioDesktop?.isDesktop ? 'electron' : 'pwa';
-}
+export { detectStandaloneMobile, detectClientKind };
 
 function currentViewFromUrl() {
   const v = new URLSearchParams(location.search).get('view');
@@ -87,7 +83,7 @@ function setView(name, { push = false } = {}) {
 
 function initDesktopChrome() {
   const desktop = window.claudioDesktop;
-  if (!desktop?.isDesktop) return;
+  if (!window.claudioDesktop?.isDesktop) return;
   document.documentElement.classList.add('is-desktop');
   const titlebar = document.getElementById('desktop-titlebar');
   if (titlebar) titlebar.hidden = false;
@@ -380,7 +376,10 @@ function connectWs() {
     clearRetry();
     open();
   };
-  document.addEventListener('visibilitychange', () => kick());
+  document.addEventListener('visibilitychange', () => {
+    document.documentElement.classList.toggle('is-bg-hidden', document.visibilityState === 'hidden');
+    kick();
+  });
   window.addEventListener('focus', () => kick());
   window.addEventListener('online', () => kick({ probe: true }));
   window.addEventListener('pageshow', ev => { if (ev.persisted) kick({ probe: true }); });
