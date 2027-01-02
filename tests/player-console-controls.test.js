@@ -3,8 +3,16 @@ import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 
 const indexHtml = fs.readFileSync(path.resolve('pwa/index.html'), 'utf8');
-const playerJs = fs.readFileSync(path.resolve('pwa/views/player.js'), 'utf8');
-const stylesCss = fs.readFileSync(path.resolve('pwa/styles.css'), 'utf8');
+const playerJs = [
+  'pwa/views/player.js',
+  'pwa/player-telemetry.js',
+  'pwa/player-host.js',
+  'pwa/views/ui.js',
+].map(p => fs.readFileSync(path.resolve(p), 'utf8')).join('\n');
+const stylesCss = [
+  fs.readFileSync(path.resolve('pwa/styles.css'), 'utf8'),
+  fs.readFileSync(path.resolve('pwa/styles-pixel.css'), 'utf8'),
+].join('\n');
 
 describe('player console controls', () => {
   it('播放页采用宣纸水墨舞台，保留墨团头像、水墨封面与场景胶囊', () => {

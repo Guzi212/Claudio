@@ -324,12 +324,12 @@ describe('POST /api/host/ask & /api/host/reply', () => {
   });
 
   it('前端 bindHostAskForm 仅在 /api/host/ask 成功后才展示「已发给主持人」，避免失败时状态矛盾', () => {
-    const playerSrc = fs.readFileSync(path.resolve('pwa/views/player.js'), 'utf8');
-    const start = playerSrc.indexOf('function bindHostAskForm()');
-    const end = playerSrc.indexOf('export function applyRuntime(', start);
+    const hostSrc = fs.readFileSync(path.resolve('pwa/player-host.js'), 'utf8');
+    const start = hostSrc.indexOf('function bindHostAskForm()');
+    const end = hostSrc.indexOf('\n  return {', start);
     expect(start).toBeGreaterThan(-1);
     expect(end).toBeGreaterThan(start);
-    const fnBody = playerSrc.slice(start, end);
+    const fnBody = hostSrc.slice(start, end);
     const fetchIdx = fnBody.indexOf("fetch('/api/host/ask'");
     const sentMsgIdx = fnBody.indexOf('已发给主持人，正在为你处理…');
     expect(fetchIdx).toBeGreaterThan(-1);

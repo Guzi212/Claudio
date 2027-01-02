@@ -11,30 +11,24 @@ import { axiosProxyOptions } from '../outbound-proxy.js';
 import {
   clearRenewFailure,
   clearTransientRenewFailure,
+  computeRefreshTickMs,
+  createAutoRefreshController,
   extractErrorMessage,
+  hasRefreshIntervalElapsed,
   isTransientUpstreamError,
+  parseRefreshIntervalMs,
   recordRenewFailure,
 } from './renew-status.js';
 
 export const REFRESHED_AT_PREF = 'qq_token_refreshed_at';
 export const MUSICID_PREF = 'qq_musicid';
 
-const MAX_TRANSIENT_RETRIES = 2;
-const DEFAULT_RETRY_DELAY_MS = 15_000;
-
 export function qqBaseUrl() {
   return String(process.env.QQ_API_BASE || '').trim().replace(/\/+$/, '');
 }
 
 export function refreshIntervalMs() {
-  const h = Number(process.env.QQ_REFRESH_INTERVAL_HOURS);
-  const hours = Number.isFinite(h) && h > 0 ? h : 24;
-  return hours * 60 * 60 * 1000;
-}
-
-function tickMs() {
-  const interval = refreshIntervalMs();
-  return Math.max(5 * 60 * 1000, Math.min(interval / 4, 6 * 60 * 60 * 1000));
+  return parseRefreshIntervalMs(process.env.QQ_REFRESH_INTERVAL_HOURS);
 }
 
 async function defaultGet(url, params = {}) {
@@ -48,9 +42,7 @@ async function defaultPost(url, params = {}) {
 }
 
 export function needsRenew({ db = dbApi, now = Date.now(), intervalMs = refreshIntervalMs() } = {}) {
-  const last = Number(db.getPref(REFRESHED_AT_PREF)) || 0;
-  if (!last) return true;
-  return now - last >= intervalMs;
+  return hasRefreshIntervalElapsed(REFRESHED_AT_PREF, { db, now, intervalMs });
 }
 
 export async function fetchQQLoginStatus({ httpGet = defaultGet } = {}) {
@@ -207,82 +199,16 @@ export async function runRefreshTick({
   return r;
 }
 
-let refreshTimer = null;
-let retryTimer = null;
-let refreshGeneration = 0;
+const autoRefresh = createAutoRefreshController({
+  tag: 'qq-login',
+  isEnabled: () => Boolean(qqBaseUrl()),
+  getTickMs: () => computeRefreshTickMs(refreshIntervalMs()),
+  ensureLogin,
+  runRefreshTick,
+});
 
-export function startAutoRefresh(opts = {}) {
-  stopAutoRefresh();
-  if (!qqBaseUrl()) return null;
-  const gen = refreshGeneration;
-  const {
-    initialRetry = false,
-    retryDelayMs = DEFAULT_RETRY_DELAY_MS,
-    ...tickOpts
-  } = opts;
-  const delayMs = Number.isFinite(Number(retryDelayMs)) && Number(retryDelayMs) > 0
-    ? Number(retryDelayMs)
-    : DEFAULT_RETRY_DELAY_MS;
-  let transientRetries = 0;
-
-  const scheduleRetry = mode => {
-    if (gen !== refreshGeneration || transientRetries >= MAX_TRANSIENT_RETRIES) return;
-    if (retryTimer) clearTimeout(retryTimer);
-    transientRetries += 1;
-    retryTimer = setTimeout(() => {
-      retryTimer = null;
-      if (gen !== refreshGeneration) return;
-      const run = mode === 'ensure' ? ensureLogin(tickOpts) : runRefreshTick(tickOpts);
-      run
-        .then(res => {
-          if (gen !== refreshGeneration) return;
-          if (res?.transient) {
-            scheduleRetry(mode);
-          } else {
-            transientRetries = 0;
-          }
-        })
-        .catch(err => {
-          console.warn('[qq-login] 短延迟重试异常：', extractErrorMessage(err));
-        });
-    }, delayMs);
-    if (typeof retryTimer.unref === 'function') retryTimer.unref();
-  };
-
-  refreshTimer = setInterval(() => {
-    if (gen !== refreshGeneration) return;
-    runRefreshTick(tickOpts)
-      .then(res => {
-        if (gen !== refreshGeneration) return;
-        if (res?.transient) {
-          scheduleRetry('tick');
-        } else {
-          transientRetries = 0;
-        }
-      })
-      .catch(err => {
-        console.warn('[qq-login] 巡检异常：', extractErrorMessage(err));
-      });
-  }, tickMs());
-  if (typeof refreshTimer.unref === 'function') refreshTimer.unref();
-
-  if (initialRetry) {
-    scheduleRetry('ensure');
-  }
-  return refreshTimer;
-}
-
-export function stopAutoRefresh() {
-  refreshGeneration += 1;
-  if (refreshTimer) {
-    clearInterval(refreshTimer);
-    refreshTimer = null;
-  }
-  if (retryTimer) {
-    clearTimeout(retryTimer);
-    retryTimer = null;
-  }
-}
+export const startAutoRefresh = autoRefresh.startAutoRefresh;
+export const stopAutoRefresh = autoRefresh.stopAutoRefresh;
 
 export default {
   REFRESHED_AT_PREF,

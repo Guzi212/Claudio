@@ -1,5 +1,5 @@
 import { dbApi as defaultDb } from '../db.js';
-import { applyControl, SCENE_PREF_KEY } from '../playback-control.js';
+import { applyControl } from '../playback-control.js';
 import { normalizeClientDelivery } from '../client-inbox.js';
 
 const CLIENT_CONTROL_COMMANDS = new Set(['play', 'pause', 'toggle', 'next', 'prev', 'jump', 'volume', 'loop', 'auto-continue']);
@@ -108,12 +108,6 @@ export function mountControlRoute(app, deps = {}) {
           trigger: body.trigger === 'adaptive' ? 'adaptive' : 'manual',
         });
       } catch { /* 音量观察失败不影响控制 */ }
-    }
-    if (result.command === 'scene') {
-      try {
-        if (result.scene?.id === 'auto') db.delPref?.(SCENE_PREF_KEY);
-        else db.setPref?.(SCENE_PREF_KEY, JSON.stringify(result.scene));
-      } catch { /* 场景落盘失败不影响控制 */ }
     }
     onRuntimeChange();
     broadcast({ type: 'state', runtime });

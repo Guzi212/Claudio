@@ -1,5 +1,5 @@
 // Settings 视图 · 集成健康 + 配置表单 + 多音源统一扫码登录
-import { showAlert, toast } from './ui.js';
+import { showAlert, toast, parseBoolSetting, withBusyButton } from './ui.js';
 import { applyPixelHostSetting, readPixelHostEnabled } from '../host-mood.js';
 
 const MASK = '****已配置';
@@ -231,33 +231,21 @@ function renderHealth(health) {
   }
 }
 
-function pickSetting(s, flatKey, groupKey, nestedKey) {
-  return s?.[flatKey] ?? s?.[groupKey]?.[nestedKey] ?? '';
-}
-
-function boolFrom(raw, fallback) {
-  const s = String(raw ?? '').trim().toLowerCase();
-  if (!s) return fallback;
-  if (['true', '1', 'yes', 'on'].includes(s)) return true;
-  if (['false', '0', 'no', 'off'].includes(s)) return false;
-  return fallback;
-}
-
 function applySettings(s) {
   if (nodes.musicProvider) {
     lastSavedProvider = s?.music_provider || 'multi';
     nodes.musicProvider.value = lastSavedProvider;
   }
   if (nodes.playbackQuality) nodes.playbackQuality.value = s?.playback_quality || 'flac';
-  if (nodes.adaptiveVol) nodes.adaptiveVol.checked = boolFrom(s?.adaptive_volume_enabled, true);
+  if (nodes.adaptiveVol) nodes.adaptiveVol.checked = parseBoolSetting(s?.adaptive_volume_enabled, true);
   if (nodes.volMax) nodes.volMax.value = s?.volume_safe_max || '85';
   if (nodes.likeTargetId) nodes.likeTargetId.value = s?.like_target_listid || '';
   if (nodes.likeTargetName) nodes.likeTargetName.value = s?.like_target_name || '';
-  if (nodes.ttsKey) nodes.ttsKey.value = pickSetting(s, 'fish_api_key', 'tts', 'apiKey');
-  if (nodes.ttsVoice) nodes.ttsVoice.value = pickSetting(s, 'fish_voice_id', 'tts', 'voiceId');
-  if (nodes.weatherEnabled) nodes.weatherEnabled.checked = boolFrom(s?.weather_enabled, true);
-  if (nodes.weatherKey) nodes.weatherKey.value = pickSetting(s, 'openweather_api_key', 'weather', 'apiKey');
-  if (nodes.weatherCity) nodes.weatherCity.value = pickSetting(s, 'openweather_city', 'weather', 'city');
+  if (nodes.ttsKey) nodes.ttsKey.value = s?.fish_api_key || '';
+  if (nodes.ttsVoice) nodes.ttsVoice.value = s?.fish_voice_id || '';
+  if (nodes.weatherEnabled) nodes.weatherEnabled.checked = parseBoolSetting(s?.weather_enabled, true);
+  if (nodes.weatherKey) nodes.weatherKey.value = s?.openweather_api_key || '';
+  if (nodes.weatherCity) nodes.weatherCity.value = s?.openweather_city || '';
   if (nodes.uiTheme) {
     nodes.uiTheme.value = s?.ui_theme || 'auto';
     window.dispatchEvent(new CustomEvent('claudio:theme', { detail: nodes.uiTheme.value }));
@@ -268,9 +256,9 @@ function applySettings(s) {
     applyPixelHostSetting(on, { persist: false });
   }
   if (nodes.globalHotkey) nodes.globalHotkey.value = s?.global_hotkey || 'CTRL+ALT+K';
-  if (nodes.hotkeyMedia) nodes.hotkeyMedia.checked = boolFrom(s?.hotkey_media_key, false);
-  if (nodes.closeToTray) nodes.closeToTray.checked = boolFrom(s?.close_to_tray, true);
-  if (nodes.alwaysTopMini) nodes.alwaysTopMini.checked = boolFrom(s?.always_on_top_mini, true);
+  if (nodes.hotkeyMedia) nodes.hotkeyMedia.checked = parseBoolSetting(s?.hotkey_media_key, false);
+  if (nodes.closeToTray) nodes.closeToTray.checked = parseBoolSetting(s?.close_to_tray, true);
+  if (nodes.alwaysTopMini) nodes.alwaysTopMini.checked = parseBoolSetting(s?.always_on_top_mini, true);
 }
 
 // 构造 PUT body：跳过 mask 占位（避免覆盖原 key）
@@ -332,34 +320,29 @@ async function load(force = false) {
   }
 }
 
-async function save() {
-  btnSave.disabled = true;
-  const original = btnSave.textContent;
-  btnSave.textContent = '保存中…';
-  try {
-    const payload = buildPayload();
-    const r = await fetch('/api/settings', {
-      method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    });
-    if (!r.ok) throw new Error(`HTTP ${r.status}`);
-    if (payload.ui_theme) {
-      window.dispatchEvent(new CustomEvent('claudio:theme', { detail: payload.ui_theme }));
+function save() {
+  return withBusyButton(btnSave, '保存中…', async () => {
+    try {
+      const payload = buildPayload();
+      const r = await fetch('/api/settings', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      if (payload.ui_theme) {
+        window.dispatchEvent(new CustomEvent('claudio:theme', { detail: payload.ui_theme }));
+      }
+      if (nodes.pixelHost) {
+        applyPixelHostSetting(nodes.pixelHost.checked);
+      }
+      window.claudioDesktop?.syncSettings?.(payload);
+      toast('已保存并生效');
+      load(true);
+    } catch (err) {
+      showAlert(`保存失败：${err.message}`);
     }
-    if (nodes.pixelHost) {
-      applyPixelHostSetting(nodes.pixelHost.checked);
-    }
-    window.claudioDesktop?.syncSettings?.(payload);
-    toast('已保存并生效');
-    // 保存后刷新健康（key 填上后可能从 ○ 变 ✓）
-    load(true);
-  } catch (err) {
-    showAlert(`保存失败：${err.message}`);
-  } finally {
-    btnSave.textContent = original;
-    btnSave.disabled = false;
-  }
+  });
 }
 
 // ──────────── 三源统一扫码登录弹窗 ────────────
@@ -484,31 +467,22 @@ function openReloginModal(provider, { qrImg, qrUrl, key, type = 'qq' }) {
   reloginState = { provider, key, pollId, probeId, modal: backdrop };
 }
 
-async function startProviderRelogin(provider, { qqType = 'qq' } = {}) {
+function startProviderRelogin(provider, { qqType = 'qq' } = {}) {
   const cfg = RELOGIN_PROVIDERS[provider];
-  if (!cfg) return;
-  const btn = loginEls[provider]?.button;
-  const originalText = btn ? btn.textContent : '扫码登录';
-  if (btn) {
-    btn.disabled = true;
-    btn.textContent = '生成中…';
-  }
-  try {
-    const startEndpoint = provider === 'qq'
-      ? `${cfg.startUrl}?type=${encodeURIComponent(qqType)}`
-      : cfg.startUrl;
-    const r = await fetch(startEndpoint, { method: 'POST' });
-    const data = await r.json();
-    if (!data.ok) throw new Error(data.error || `HTTP ${r.status}`);
-    openReloginModal(provider, { ...data, type: data.type || qqType });
-  } catch (err) {
-    showAlert(`${cfg.label}扫码启动失败：${err.message}`);
-  } finally {
-    if (btn) {
-      btn.textContent = originalText;
-      btn.disabled = false;
+  if (!cfg) return Promise.resolve();
+  return withBusyButton(loginEls[provider]?.button, '生成中…', async () => {
+    try {
+      const startEndpoint = provider === 'qq'
+        ? `${cfg.startUrl}?type=${encodeURIComponent(qqType)}`
+        : cfg.startUrl;
+      const r = await fetch(startEndpoint, { method: 'POST' });
+      const data = await r.json();
+      if (!data.ok) throw new Error(data.error || `HTTP ${r.status}`);
+      openReloginModal(provider, { ...data, type: data.type || qqType });
+    } catch (err) {
+      showAlert(`${cfg.label}扫码启动失败：${err.message}`);
     }
-  }
+  });
 }
 
 export function initSettings() {
@@ -543,10 +517,7 @@ export function initSettings() {
 
   const btnTtsTest = document.querySelector('button[data-test="tts"]');
   if (btnTtsTest) {
-    btnTtsTest.addEventListener('click', async () => {
-      btnTtsTest.disabled = true;
-      const original = btnTtsTest.textContent;
-      btnTtsTest.textContent = '合成中…';
+    btnTtsTest.addEventListener('click', () => withBusyButton(btnTtsTest, '合成中…', async () => {
       try {
         const voiceId = nodes.ttsVoice.value.trim();
         const r = await fetch('/api/test/tts', {
@@ -559,19 +530,13 @@ export function initSettings() {
         new Audio(data.url).play();
       } catch (err) {
         showAlert(`试听失败：${err.message}`);
-      } finally {
-        btnTtsTest.textContent = original;
-        btnTtsTest.disabled = false;
       }
-    });
+    }));
   }
 
   const btnWeatherTest = document.querySelector('button[data-test="weather"]');
   if (btnWeatherTest) {
-    btnWeatherTest.addEventListener('click', async () => {
-      btnWeatherTest.disabled = true;
-      const original = btnWeatherTest.textContent;
-      btnWeatherTest.textContent = '检测中…';
+    btnWeatherTest.addEventListener('click', () => withBusyButton(btnWeatherTest, '检测中…', async () => {
       try {
         const r = await fetch('/api/test/weather', { method: 'POST' });
         const data = await r.json();
@@ -580,11 +545,8 @@ export function initSettings() {
         toast(`${city} ${temp}°C · ${condition} · 湿度 ${humidity}%`);
       } catch (err) {
         showAlert(`天气测试失败：${err.message}`);
-      } finally {
-        btnWeatherTest.textContent = original;
-        btnWeatherTest.disabled = false;
       }
-    });
+    }));
   }
 
   const btnClearLike = document.getElementById('btn-clear-like-target');

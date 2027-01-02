@@ -31,6 +31,22 @@ export function mountMemoryRoutes(app, deps = {}) {
   const broadcast = typeof deps.broadcast === 'function' ? deps.broadcast : () => {};
   const nowFn = typeof deps.now === 'function' ? deps.now : () => Date.now();
 
+  function pruneDislikedFromPool(track) {
+    const runtime = getRuntime?.();
+    if (!runtime) return;
+    try {
+      const pruned = removeTrackFromContinuePool(runtime, track, { db });
+      if (pruned.removed > 0) {
+        broadcast({ type: 'continue-pool', continuePool: pruned.continuePool });
+      }
+    } catch { /* 剔除续播池失败不影响遥测落库 */ }
+  }
+
+  function trySyncTraits(ts) {
+    if (typeof db.upsertMemoryTrait !== 'function') return;
+    try { syncLearnedTraits(db, { now: ts }); } catch { /* ignore */ }
+  }
+
   app.get('/api/memory/brief', (req, res) => {
     try {
       const days = Math.max(1, Math.min(90, Number(req.query?.days) || 30));
@@ -382,22 +398,14 @@ export function mountMemoryRoutes(app, deps = {}) {
             title: effectiveTitle,
             artist: effectiveArtist,
           });
-          const runtime = getRuntime?.();
-          if (runtime) {
-            try {
-              const pruned = removeTrackFromContinuePool(runtime, {
-                kugouId: effectiveHash,
-                title: effectiveTitle,
-                artist: effectiveArtist,
-              }, { db });
-              if (pruned.removed > 0) {
-                broadcast({ type: 'continue-pool', continuePool: pruned.continuePool });
-              }
-            } catch { /* 剔除续播池失败不影响遥测落库 */ }
-          }
+          pruneDislikedFromPool({
+            kugouId: effectiveHash,
+            title: effectiveTitle,
+            artist: effectiveArtist,
+          });
         }
-        if (typeof db.upsertMemoryTrait === 'function' && (outcome === 'completed' || outcome === 'skipped' || outcome === 'disliked')) {
-          try { syncLearnedTraits(db, { now: ts }); } catch { /* */ }
+        if (outcome === 'completed' || outcome === 'skipped' || outcome === 'disliked') {
+          trySyncTraits(ts);
         }
         res.json({ ok: true, session });
         return;
@@ -422,22 +430,8 @@ export function mountMemoryRoutes(app, deps = {}) {
             finalVolume: body.finalVolume ?? null,
           });
         }
-        if (typeof db.upsertMemoryTrait === 'function') {
-          try { syncLearnedTraits(db, { now: ts }); } catch { /* */ }
-        }
-        const runtime = getRuntime?.();
-        if (runtime) {
-          try {
-            const pruned = removeTrackFromContinuePool(runtime, {
-              kugouId: kugouId || null,
-              title,
-              artist,
-            }, { db });
-            if (pruned.removed > 0) {
-              broadcast({ type: 'continue-pool', continuePool: pruned.continuePool });
-            }
-          } catch { /* 剔除续播池失败不影响遥测落库 */ }
-        }
+        trySyncTraits(ts);
+        pruneDislikedFromPool({ kugouId: kugouId || null, title, artist });
         res.json({ ok: true, id: fbId });
         return;
       }

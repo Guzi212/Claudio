@@ -1,4 +1,3 @@
-import fs from 'node:fs';
 import { resolveReadUserFile, writeUserFile } from '../services/user-files.js';
 
 const DISTILLED_RE = /<!--\s*kugou-distilled:start\s*-->[\s\S]*?<!--\s*kugou-distilled:end\s*-->/;
@@ -14,6 +13,18 @@ function mergeTaste(incoming, existing) {
 }
 
 export function mountTasteRoutes(app, { rootDir }) {
+  if (typeof app.get === 'function') {
+    app.get('/api/taste', (_req, res) => {
+      try {
+        const taste = resolveReadUserFile(rootDir, 'user/taste.md').content;
+        const routines = resolveReadUserFile(rootDir, 'user/routines.md').content;
+        res.json({ taste, routines });
+      } catch (err) {
+        res.status(500).json({ error: err.message });
+      }
+    });
+  }
+
   app.put('/api/taste', (req, res) => {
     try {
       const body = req.body || {};

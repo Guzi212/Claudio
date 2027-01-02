@@ -3,7 +3,10 @@ import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 
 const html = fs.readFileSync(path.resolve('pwa/index.html'), 'utf8');
-const css = fs.readFileSync(path.resolve('pwa/styles.css'), 'utf8');
+const css = [
+  fs.readFileSync(path.resolve('pwa/styles.css'), 'utf8'),
+  fs.readFileSync(path.resolve('pwa/styles-pixel.css'), 'utf8'),
+].join('\n');
 const sw = fs.readFileSync(path.resolve('pwa/sw.js'), 'utf8');
 const manifest = JSON.parse(fs.readFileSync(path.resolve('pwa/manifest.json'), 'utf8'));
 
@@ -45,7 +48,10 @@ describe('radio visual contract (ink-on-xuan-paper)', () => {
       expect(css).toContain(`:root[data-daypart="${part}"]`);
     }
     expect(css).toMatch(/\.ink-tint\s*\{[^}]*background:\s*var\(--tint\)/);
-    const playerJs = fs.readFileSync(path.resolve('pwa/views/player.js'), 'utf8');
+    const playerJs = [
+      fs.readFileSync(path.resolve('pwa/views/player.js'), 'utf8'),
+      fs.readFileSync(path.resolve('pwa/player-host.js'), 'utf8'),
+    ].join('\n');
     expect(playerJs).toContain('function daypartFor(');
     expect(playerJs).toContain('root.dataset.daypart = daypart');
     expect(playerJs).toContain("daypart === 'night' ? '#moon' : '#sun'");
@@ -66,6 +72,12 @@ describe('radio visual contract (ink-on-xuan-paper)', () => {
     expect(css).toMatch(/\.ink-mist\s*\{[^}]*will-change:\s*transform/);
     expect(css).not.toContain('backdrop-filter');
     expect(css).not.toMatch(/@keyframes[^{]+\{[^}]*filter:/);
+    expect(css).not.toMatch(/transition\s*:\s*all\b/);
+    for (const token of ['--dur-fast', '--dur-normal', '--dur-slow', '--ease-out', '--ease-spring']) {
+      expect(css).toContain(token);
+    }
+    expect(css).toMatch(/\.ink-orb\s*\{[^}]*transform:\s*translate3d\(/);
+    expect(sw).toContain("'/styles-pixel.css'");
     expect(html).not.toContain('feTurbulence');
     expect(html).not.toContain('feGaussianBlur');
     expect(html).not.toContain('class="field-hint"');
@@ -120,6 +132,8 @@ describe('radio visual contract (ink-on-xuan-paper)', () => {
     expect(sw).toContain('\'/views/playlists.js\'');
     expect(sw).not.toContain('studio-visual.js');
     expect(sw).not.toContain('env-strip.js');
+    expect(fs.existsSync(path.resolve('pwa/components/studio-visual.js'))).toBe(false);
+    expect(fs.existsSync(path.resolve('pwa/components/env-strip.js'))).toBe(false);
   });
 
   it('设置页提供像素数码第 4 主题选项与数码小人开关，深夜蓝金样式严格隔离在 [data-theme="pixel"] 下', () => {

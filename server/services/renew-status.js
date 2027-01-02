@@ -147,6 +147,126 @@ export function clearTransientRenewFailure(prefix, { db = dbApi } = {}) {
   return true;
 }
 
+export function parseRefreshIntervalMs(rawHours, defaultHours = 24) {
+  const h = Number(rawHours);
+  const hours = Number.isFinite(h) && h > 0 ? h : defaultHours;
+  return hours * 60 * 60 * 1000;
+}
+
+export function computeRefreshTickMs(intervalMs) {
+  return Math.max(5 * 60 * 1000, Math.min(intervalMs / 4, 6 * 60 * 60 * 1000));
+}
+
+export function hasRefreshIntervalElapsed(prefKey, { db = dbApi, now = Date.now(), intervalMs }) {
+  const last = Number(db?.getPref?.(prefKey)) || 0;
+  if (!last) return true;
+  return now - last >= intervalMs;
+}
+
+export async function resolveCookieProbeState(cookie, { isAlive = null, probe, httpGet } = {}) {
+  if (typeof isAlive !== 'function') {
+    return probe(cookie, { httpGet });
+  }
+  try {
+    const verdict = await isAlive(cookie, { httpGet });
+    if (verdict === 'alive' || verdict === 'invalid' || verdict === 'unreachable') {
+      return verdict;
+    }
+    return verdict ? 'alive' : 'invalid';
+  } catch (err) {
+    return isTransientUpstreamError(err) ? 'unreachable' : 'invalid';
+  }
+}
+
+export function createAutoRefreshController({
+  tag,
+  isEnabled = () => true,
+  getTickMs,
+  ensureLogin,
+  runRefreshTick,
+  maxRetries = 2,
+  defaultRetryDelayMs = 15_000,
+}) {
+  let refreshTimer = null;
+  let retryTimer = null;
+  let refreshGeneration = 0;
+
+  function stopAutoRefresh() {
+    refreshGeneration += 1;
+    if (refreshTimer) {
+      clearInterval(refreshTimer);
+      refreshTimer = null;
+    }
+    if (retryTimer) {
+      clearTimeout(retryTimer);
+      retryTimer = null;
+    }
+  }
+
+  function startAutoRefresh(opts = {}) {
+    stopAutoRefresh();
+    if (!isEnabled()) return null;
+    const gen = refreshGeneration;
+    const {
+      initialRetry = false,
+      retryDelayMs = defaultRetryDelayMs,
+      ...tickOpts
+    } = opts;
+    const delayMs = Number.isFinite(Number(retryDelayMs)) && Number(retryDelayMs) > 0
+      ? Number(retryDelayMs)
+      : defaultRetryDelayMs;
+    let transientRetries = 0;
+
+    const scheduleRetry = mode => {
+      if (gen !== refreshGeneration || transientRetries >= maxRetries) return;
+      if (retryTimer) clearTimeout(retryTimer);
+      transientRetries += 1;
+      retryTimer = setTimeout(() => {
+        retryTimer = null;
+        if (gen !== refreshGeneration) return;
+        const run = mode === 'ensure' ? ensureLogin(tickOpts) : runRefreshTick(tickOpts);
+        run
+          .then(res => {
+            if (gen !== refreshGeneration) return;
+            if (res?.transient) {
+              scheduleRetry(mode);
+            } else {
+              transientRetries = 0;
+            }
+          })
+          .catch(err => {
+            console.warn(`[${tag}] 短延迟重试异常：`, extractErrorMessage(err));
+          });
+      }, delayMs);
+      retryTimer.unref?.();
+    };
+
+    refreshTimer = setInterval(() => {
+      if (gen !== refreshGeneration) return;
+      runRefreshTick(tickOpts)
+        .then(res => {
+          if (gen !== refreshGeneration) return;
+          if (res?.transient) {
+            scheduleRetry('tick');
+          } else {
+            transientRetries = 0;
+          }
+        })
+        .catch(err => {
+          console.warn(`[${tag}] 巡检异常：`, extractErrorMessage(err));
+        });
+    }, getTickMs());
+    refreshTimer.unref?.();
+
+    if (initialRetry) {
+      scheduleRetry('ensure');
+    }
+    return refreshTimer;
+  }
+
+  return { startAutoRefresh, stopAutoRefresh };
+}
+
 export default {
   renewErrorKeys,
   sanitizeRenewError,
@@ -157,4 +277,9 @@ export default {
   clearRenewFailure,
   clearTransientRenewFailure,
   readRenewFailure,
+  parseRefreshIntervalMs,
+  computeRefreshTickMs,
+  hasRefreshIntervalElapsed,
+  resolveCookieProbeState,
+  createAutoRefreshController,
 };

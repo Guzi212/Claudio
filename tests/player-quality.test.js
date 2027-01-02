@@ -3,7 +3,10 @@ import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 
 const indexHtml = fs.readFileSync(path.resolve('pwa/index.html'), 'utf8');
-const playerJs = fs.readFileSync(path.resolve('pwa/views/player.js'), 'utf8');
+const playerJs = [
+  fs.readFileSync(path.resolve('pwa/views/player.js'), 'utf8'),
+  fs.readFileSync(path.resolve('pwa/player-quality.js'), 'utf8'),
+].join('\n');
 const settingsJs = fs.readFileSync(path.resolve('pwa/views/settings.js'), 'utf8');
 const kugouJs = fs.readFileSync(path.resolve('server/services/kugou.js'), 'utf8');
 

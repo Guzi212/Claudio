@@ -2,7 +2,10 @@ import fs from 'node:fs';
 import { describe, it, expect } from 'vitest';
 
 const app = fs.readFileSync('./pwa/app.js', 'utf8');
-const player = fs.readFileSync('./pwa/views/player.js', 'utf8');
+const player = [
+  fs.readFileSync('./pwa/views/player.js', 'utf8'),
+  fs.readFileSync('./pwa/player-host.js', 'utf8'),
+].join('\n');
 const html = fs.readFileSync('./pwa/index.html', 'utf8');
 
 describe('WS 断线重连', () => {

@@ -3,6 +3,15 @@
 // 暂存 external-queue / continue-pool / client-control / host-reply，
 // 写入 state.db（保留 TTL），待该 clientId 重连 identify 后自动按序补发并清空。
 
+import {
+  resolveSqliteDb,
+  isClosedDbError,
+  isBusyDbError,
+  runSqliteWrite,
+} from './sqlite-helpers.js';
+
+export { isBusyDbError };
+
 export const DEFAULT_INBOX_TTL_MS = 15 * 60 * 1000;
 export const DEFAULT_MAX_PER_CLIENT = 20;
 export const DEFAULT_MAX_CLIENTS = 200;
@@ -17,29 +26,6 @@ export function ensureClientInboxTable(database) {
     );
     CREATE INDEX IF NOT EXISTS idx_client_inbox_expires ON client_inbox(expires_at);
   `);
-}
-
-function resolveSqliteDb(db) {
-  if (!db || typeof db !== 'object') return null;
-  if (typeof db.exec === 'function' && typeof db.prepare === 'function') return db;
-  if (db.raw && typeof db.raw.exec === 'function' && typeof db.raw.prepare === 'function') return db.raw;
-  return null;
-}
-
-function isClosedDbError(err) {
-  const msg = String(err?.message || err || '');
-  return /not open|already closed|database.*closed|statement has been finalized/i.test(msg);
-}
-
-export function isBusyDbError(err) {
-  if (!err) return false;
-  const code = Number(err.errcode);
-  if (Number.isInteger(code)) {
-    const primary = code & 0xff;
-    if (primary === 5 || primary === 6) return true;
-  }
-  const msg = String(err?.message || err?.errstr || err || '');
-  return /database is locked|database table is locked|sqlite_busy|sqlite_locked/i.test(msg);
 }
 
 export function normalizeClientDelivery(result) {
@@ -156,30 +142,15 @@ export function createClientInbox({
     if (!s) {
       return { ok: true, persisted: false, busy: false, error: null };
     }
-    let begun = false;
-    try {
-      if (transactional) {
-        sqlite.exec('BEGIN IMMEDIATE');
-        begun = true;
-      }
-      fn(s);
-      if (transactional) {
-        sqlite.exec('COMMIT');
-        begun = false;
-      }
-      return { ok: true, persisted: true, busy: false, error: null };
-    } catch (err) {
-      if (begun) {
-        try { sqlite.exec('ROLLBACK'); } catch { /* ignore */ }
-      }
-      if (isClosedDbError(err)) {
+    return runSqliteWrite(sqlite, () => fn(s), {
+      transactional,
+      tag: 'client-inbox',
+      isClosed: () => dbClosed,
+      onClosed: () => {
         dbClosed = true;
         stmts = null;
-        return { ok: true, persisted: false, busy: false, error: null };
-      }
-      console.warn('[client-inbox] sqlite sync failed:', err?.message || err);
-      return { ok: false, persisted: false, busy: isBusyDbError(err), error: err };
-    }
+      },
+    });
   }
 
   function maxItemExpiresAt(items) {

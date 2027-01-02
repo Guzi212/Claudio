@@ -478,6 +478,8 @@ if (!gotLock) {
 
   app.on('before-quit', () => {
     isQuitting = true;
+    clearTimeout(saveTimer);
+    saveTimer = null;
     globalShortcut.unregisterAll();
     if (windowState) saveWindowState(app.getPath('userData'), windowState);
     supervisor?.stop();

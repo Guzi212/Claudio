@@ -9,9 +9,14 @@ import { cookieMapFromSetCookie, serializeCookie } from './kugou-cookie.js';
 import {
   clearRenewFailure,
   clearTransientRenewFailure,
+  computeRefreshTickMs,
+  createAutoRefreshController,
   extractErrorMessage,
+  hasRefreshIntervalElapsed,
   isTransientUpstreamError,
+  parseRefreshIntervalMs,
   recordRenewFailure,
+  resolveCookieProbeState,
 } from './renew-status.js';
 
 const QR_KEY_PATH     = '/login/qr/key';
@@ -22,9 +27,6 @@ const REFRESH_PATH    = '/login/refresh';
 
 export const COOKIE_PREF = 'netease_cookie';
 export const REFRESHED_AT_PREF = 'netease_token_refreshed_at';
-
-const MAX_TRANSIENT_RETRIES = 2;
-const DEFAULT_RETRY_DELAY_MS = 15_000;
 
 const SET_COOKIE_ATTRS = new Set([
   'max-age',
@@ -55,14 +57,7 @@ export function neteaseBaseUrl() {
  * 低频刷新避免频繁请求触发上游风控。
  */
 export function refreshIntervalMs() {
-  const h = Number(process.env.NETEASE_REFRESH_INTERVAL_HOURS);
-  const hours = Number.isFinite(h) && h > 0 ? h : 24;
-  return hours * 60 * 60 * 1000;
-}
-
-function tickMs() {
-  const interval = refreshIntervalMs();
-  return Math.max(5 * 60 * 1000, Math.min(interval / 4, 6 * 60 * 60 * 1000));
+  return parseRefreshIntervalMs(process.env.NETEASE_REFRESH_INTERVAL_HOURS);
 }
 
 /**
@@ -161,19 +156,8 @@ export async function isCookieAlive(cookie, opts = {}) {
   return (await probeCookie(cookie, opts)) === 'alive';
 }
 
-async function resolveProbeState(cookie, { isAlive = null, httpGet = httpGetFull } = {}) {
-  if (typeof isAlive !== 'function') {
-    return probeCookie(cookie, { httpGet });
-  }
-  try {
-    const verdict = await isAlive(cookie, { httpGet });
-    if (verdict === 'alive' || verdict === 'invalid' || verdict === 'unreachable') {
-      return verdict;
-    }
-    return verdict ? 'alive' : 'invalid';
-  } catch (err) {
-    return isTransientUpstreamError(err) ? 'unreachable' : 'invalid';
-  }
+function resolveProbeState(cookie, { isAlive = null, httpGet = httpGetFull } = {}) {
+  return resolveCookieProbeState(cookie, { isAlive, probe: probeCookie, httpGet });
 }
 
 /**
@@ -315,9 +299,7 @@ export async function renewToken(cookie, { httpGet = httpGetFull, db = dbApi, no
 }
 
 export function needsRenew({ db = dbApi, now = Date.now(), intervalMs = refreshIntervalMs() } = {}) {
-  const last = Number(db.getPref(REFRESHED_AT_PREF)) || 0;
-  if (!last) return true;
-  return now - last >= intervalMs;
+  return hasRefreshIntervalElapsed(REFRESHED_AT_PREF, { db, now, intervalMs });
 }
 
 async function maybeRenew(cookie, { httpGet, db, now }) {
@@ -435,82 +417,16 @@ export async function runRefreshTick({
   return r;
 }
 
-let refreshTimer = null;
-let retryTimer = null;
-let refreshGeneration = 0;
+const autoRefresh = createAutoRefreshController({
+  tag: 'netease-login',
+  isEnabled: () => Boolean(neteaseBaseUrl()),
+  getTickMs: () => computeRefreshTickMs(refreshIntervalMs()),
+  ensureLogin,
+  runRefreshTick,
+});
 
-export function startAutoRefresh(opts = {}) {
-  stopAutoRefresh();
-  if (!neteaseBaseUrl()) return null;
-  const gen = refreshGeneration;
-  const {
-    initialRetry = false,
-    retryDelayMs = DEFAULT_RETRY_DELAY_MS,
-    ...tickOpts
-  } = opts;
-  const delayMs = Number.isFinite(Number(retryDelayMs)) && Number(retryDelayMs) > 0
-    ? Number(retryDelayMs)
-    : DEFAULT_RETRY_DELAY_MS;
-  let transientRetries = 0;
-
-  const scheduleRetry = mode => {
-    if (gen !== refreshGeneration || transientRetries >= MAX_TRANSIENT_RETRIES) return;
-    if (retryTimer) clearTimeout(retryTimer);
-    transientRetries += 1;
-    retryTimer = setTimeout(() => {
-      retryTimer = null;
-      if (gen !== refreshGeneration) return;
-      const run = mode === 'ensure' ? ensureLogin(tickOpts) : runRefreshTick(tickOpts);
-      run
-        .then(res => {
-          if (gen !== refreshGeneration) return;
-          if (res?.transient) {
-            scheduleRetry(mode);
-          } else {
-            transientRetries = 0;
-          }
-        })
-        .catch(err => {
-          console.warn('[netease-login] 短延迟重试异常：', extractErrorMessage(err));
-        });
-    }, delayMs);
-    if (typeof retryTimer.unref === 'function') retryTimer.unref();
-  };
-
-  refreshTimer = setInterval(() => {
-    if (gen !== refreshGeneration) return;
-    runRefreshTick(tickOpts)
-      .then(res => {
-        if (gen !== refreshGeneration) return;
-        if (res?.transient) {
-          scheduleRetry('tick');
-        } else {
-          transientRetries = 0;
-        }
-      })
-      .catch(err => {
-        console.warn('[netease-login] 巡检异常：', extractErrorMessage(err));
-      });
-  }, tickMs());
-  if (typeof refreshTimer.unref === 'function') refreshTimer.unref();
-
-  if (initialRetry) {
-    scheduleRetry('ensure');
-  }
-  return refreshTimer;
-}
-
-export function stopAutoRefresh() {
-  refreshGeneration += 1;
-  if (refreshTimer) {
-    clearInterval(refreshTimer);
-    refreshTimer = null;
-  }
-  if (retryTimer) {
-    clearTimeout(retryTimer);
-    retryTimer = null;
-  }
-}
+export const startAutoRefresh = autoRefresh.startAutoRefresh;
+export const stopAutoRefresh = autoRefresh.stopAutoRefresh;
 
 export default {
   COOKIE_PREF,
